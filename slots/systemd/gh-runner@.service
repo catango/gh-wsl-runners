@@ -1,26 +1,48 @@
-# DRAFT: finish in Phase 3 (see CLAUDE.md).
 [Unit]
 Description=Ephemeral GitHub Actions runner slot %i
+# docker.service is the runner daemon (inside the runners network namespace); it also pulls in
+# runners-netns.service. runners-mirror.service (Phase 4) only orders: it is not required.
 Requires=docker.service
 After=docker.service runners-mirror.service network-online.target
 Wants=network-online.target
+# Every job ends the container, so every job is a restart. A slot with 10-20 s jobs restarts about
+# 20 times in 10 minutes (RestartSec plus guard, registration and dockerd start-up take >= 25 s per
+# cycle), which stays under the burst. A failure that exits at once (docker unreachable, image
+# missing) restarts every 10 s and trips the limit in about 5 minutes: that is the brake.
+# Transient GitHub API errors back off inside the scripts (FAILURE_BACKOFF_SEC) instead.
 StartLimitIntervalSec=600
-StartLimitBurst=10
+StartLimitBurst=30
 
 [Service]
+Type=simple
+# runners.env holds the shared settings, slot-N.env overrides them for this slot (for example
+# GITHUB_REPO). systemd EnvironmentFile does not allow trailing comments. Changes apply from the
+# next start, which is after the current job: slots are never restarted under a running job.
 EnvironmentFile=/etc/gh-runners/runners.env
 EnvironmentFile=-/etc/gh-runners/slot-%i.env
+# /run/gh-runners (0700) holds the JIT env file and the runner id. Shared by all slots, so it
+# must survive when one slot stops.
 RuntimeDirectory=gh-runners
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 ExecStartPre=-/usr/bin/docker rm -f gh-runner-%i
 ExecStart=/usr/local/lib/gh-runners/slot-run.sh %i
+# Runs after every exit, so after each job too: removes the container, the JIT env file and the
+# runner registration (404 once an ephemeral runner removed itself is fine). Never fails the stop.
 ExecStopPost=-/usr/local/lib/gh-runners/slot-cleanup.sh %i
 Restart=always
-# Exit code used by repo-guard.sh when the repo is not private: do not restart
+# 78 (EX_CONFIG) comes from the scripts for configuration and policy errors, above all a
+# repository that is not private. Restarting cannot fix those: the slot stays stopped until
+# `systemctl reset-failed gh-runner@N; systemctl start gh-runner@N`.
 RestartPreventExitStatus=78
-RestartSec=5
+RestartSec=10
+# systemd stops the docker CLI with SIGTERM, which it forwards to the container and its runner.
+# After this timeout the CLI is killed; ExecStopPost then removes whatever container is left.
 TimeoutStopSec=120
+# Only what cannot affect docker run: a private /tmp for the helper scripts' temp files and no
+# privilege gain. (The slot must stay root: it talks to the Docker socket.)
+PrivateTmp=yes
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

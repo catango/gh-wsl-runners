@@ -44,7 +44,6 @@ lint_json() {
 
 # Units are verified in a staged root that mirrors the installed layout, so ExecStart= paths
 # resolve. docker.service is a stub; it only exists so the drop-in has something to attach to.
-# The slot template (slots/systemd) joins this list in Phase 3 once its scripts exist.
 lint_units() {
   need systemd-analyze
   STAGE=$(mktemp -d)
@@ -54,6 +53,12 @@ lint_units() {
     "$STAGE/etc/systemd/system/docker.service.d/netns.conf"
   install -D -m 755 /dev/null "$STAGE/usr/bin/dockerd"
   install -D -m 755 /dev/null "$STAGE/usr/bin/nsenter"
+  install -D -m 755 /dev/null "$STAGE/usr/bin/docker"
+  local script
+  for script in slots/lib/*.sh; do
+    install -D -m 755 "$script" "$STAGE/usr/local/lib/gh-runners/$(basename "$script")"
+  done
+  install -D -m 644 slots/systemd/gh-runner@.service "$STAGE/etc/systemd/system/gh-runner@.service"
   # Empty stand-ins for the targets that default dependencies and [Install] sections name.
   local target
   for target in sysinit basic shutdown multi-user network network-online; do
@@ -62,10 +67,11 @@ lint_units() {
     printf '[Unit]\nDescription=stub %s\n' "$target" >"$STAGE/etc/systemd/system/$target.target"
   done
   printf '[Service]\nExecStart=/usr/bin/dockerd\n' >"$STAGE/etc/systemd/system/docker.service"
-  echo 'systemd-analyze verify: runners-netns.service, docker.service (+ drop-in)'
+  echo 'systemd-analyze verify: runners-netns.service, docker.service (+ drop-in), gh-runner@1.service'
   systemd-analyze verify --root="$STAGE" \
     /etc/systemd/system/runners-netns.service \
-    /etc/systemd/system/docker.service
+    /etc/systemd/system/docker.service \
+    /etc/systemd/system/gh-runner@1.service
 }
 
 # Unit tests of the slot scripts (stubbed curl and docker; no network, no Docker).

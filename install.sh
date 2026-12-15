@@ -2,8 +2,9 @@
 # Idempotent deploy of the runner host into the gh-runners distro.
 # Run as root from a checkout of this repository:  sudo ./install.sh
 #
-# Phase 1 scope: network namespace, Docker Engine, runner daemon config.
-# Later phases (slots, mirror, prune timer) extend this file.
+# Scope so far: network namespace, Docker Engine, runner daemon config (Phase 1); slot scripts,
+# the gh-runner@.service template and enabling slots 1..SLOT_COUNT (Phase 3).
+# Later phases (mirror, prune timer) extend this file.
 set -euo pipefail
 
 # --- Pins -------------------------------------------------------------------
@@ -18,7 +19,17 @@ DOCKER_REPO_URL='https://download.docker.com/linux/ubuntu'
 DOCKER_SUITE='resolute'
 
 # util-linux provides nsenter, which puts dockerd into the runners network namespace.
-BASE_PACKAGES=(ca-certificates curl gnupg iproute2 iptables util-linux)
+# jq and openssl are used by the slot scripts (JWT signing, JSON handling).
+BASE_PACKAGES=(ca-certificates curl gnupg iproute2 iptables jq openssl util-linux)
+
+# Slots. Config lives outside this repository, in /etc/gh-runners (root only).
+CONFIG_DIR=/etc/gh-runners
+RUNNERS_ENV=$CONFIG_DIR/runners.env
+SLOT_LIB_DIR=/usr/local/lib/gh-runners
+# Slots are only started when all of these are set (values are not validated beyond the image pin
+# and the key file: the slot scripts do that and refuse loudly).
+SLOT_REQUIRED_SETTINGS=(GITHUB_OWNER GITHUB_REPO GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID
+  GITHUB_APP_KEY_FILE RUNNER_LABELS RUNNER_NAME_PREFIX RUNNER_IMAGE SLOT_CPUS SLOT_MEMORY)
 # The packaged dockerd command line. host/systemd/docker.service.d/netns.conf repeats it behind
 # nsenter, so a package that changes it must not be picked up silently.
 EXPECTED_DOCKER_EXECSTART='ExecStart=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock'
@@ -183,6 +194,80 @@ start_docker() {
   fi
 }
 
+# env_value NAME: the last NAME=value in runners.env, with one pair of quotes removed. The file is
+# in systemd EnvironmentFile syntax and is never sourced.
+env_value() {
+  sed -n "s/^$1=//p" "$RUNNERS_ENV" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+
+# Slot scripts and the unit template. A separate flag from UNITS_CHANGED on purpose: that one makes
+# install.sh restart dockerd, which would kill every running job. A new slot unit only needs a
+# daemon-reload; running slots pick it up when they restart after their job.
+install_slot_files() {
+  SLOT_UNIT_CHANGED=0
+  install -d -o root -g root -m 0700 "$CONFIG_DIR"
+  local script
+  for script in "$REPO_DIR"/slots/lib/*.sh; do
+    sync_file "$script" "$SLOT_LIB_DIR/$(basename "$script")" 755 || true
+  done
+  if sync_file "$REPO_DIR/slots/systemd/gh-runner@.service" /etc/systemd/system/gh-runner@.service 644; then
+    SLOT_UNIT_CHANGED=1
+  fi
+}
+
+# Enables and starts slots 1..SLOT_COUNT (default 3) once runners.env is complete, and disables
+# slots above the count. Never restarts a running slot: it would kill its job.
+configure_slots() {
+  ((SLOT_UNIT_CHANGED == 0)) || systemctl daemon-reload
+  if [[ ! -f $RUNNERS_ENV ]]; then
+    log "no $RUNNERS_ENV yet: slots stay disabled (see docs/slots.md)"
+    return
+  fi
+  local count name value n unit state missing=()
+  count=$(env_value SLOT_COUNT)
+  count=${count:-3}
+  [[ $count =~ ^[0-9]+$ ]] || die "SLOT_COUNT in $RUNNERS_ENV must be a number, got: $count"
+  for name in "${SLOT_REQUIRED_SETTINGS[@]}"; do
+    [[ -n $(env_value "$name") ]] || missing+=("$name")
+  done
+  value=$(env_value RUNNER_IMAGE)
+  if [[ -n $value && ! $value =~ @sha256:[0-9a-f]{64}$ ]]; then
+    missing+=('RUNNER_IMAGE (must be pinned: ...@sha256:<digest>)')
+  fi
+  value=$(env_value GITHUB_APP_KEY_FILE)
+  if [[ -n $value && ! -f $value ]]; then
+    missing+=("GITHUB_APP_KEY_FILE ($value does not exist)")
+  fi
+  if ((${#missing[@]} > 0)); then
+    log "slots not started; fix $RUNNERS_ENV first: ${missing[*]}"
+    return
+  fi
+
+  for ((n = 1; n <= count; n++)); do
+    unit="gh-runner@$n.service"
+    systemctl enable "$unit" >/dev/null 2>&1
+    state=$(systemctl is-active "$unit" || true)
+    case $state in
+      active | activating) ;;
+      *)
+        log "starting $unit (was: $state)"
+        systemctl reset-failed "$unit" 2>/dev/null || true
+        systemctl start "$unit"
+        ;;
+    esac
+  done
+
+  # Slots above the count (the count was lowered): stop them for good. This ends their job.
+  while read -r unit _; do
+    n=${unit#gh-runner@}
+    n=${n%.service}
+    if [[ $n =~ ^[0-9]+$ ]] && ((n > count)); then
+      log "disabling $unit (SLOT_COUNT=$count)"
+      systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    fi
+  done < <(systemctl list-unit-files 'gh-runner@*.service' --state=enabled --no-legend 2>/dev/null || true)
+}
+
 main() {
   check_host
   TMP=$(mktemp -d)
@@ -190,6 +275,7 @@ main() {
 
   install_base_packages
   install_host_files
+  install_slot_files
   start_netns
 
   # Remember whether dockerd was already running before the package install could start it.
@@ -199,12 +285,16 @@ main() {
   install_docker
   check_docker_unit
   start_docker "$was_active"
+  configure_slots
 
-  log 'Phase 1 install complete'
+  log 'install complete (Phases 1 and 3)'
   printf '    dockerd network namespace: %s\n' \
     "$(ip netns identify "$(systemctl show docker.service -p MainPID --value)" 2>/dev/null || echo 'unknown')"
   printf '    docker %s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 'unreachable')"
-  printf '    next: sudo scripts/check-phase1.sh\n'
+  printf '    next: sudo scripts/check-phase1.sh, then see docs/slots.md and run sudo scripts/check-phase3.sh\n'
 }
 
-main "$@"
+# Sourcing this file (scripts/test-slots.sh does) defines the functions without deploying anything.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

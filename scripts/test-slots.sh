@@ -297,6 +297,65 @@ reset; set_env; happy_api; printf 'garbage ../../x\n' >"$RUN/slot-1.id"
 run "$LIB/slot-cleanup.sh" 1
 check 'a malformed id file is ignored, with no API calls' test ! -e "$LOG/curl.keys"
 
+
+# --- install.sh configure_slots ---------------------------------------------------------------
+echo 'install.sh (configure_slots, with a stub systemctl)'
+cat >"$STUBS/systemctl" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_LOG/systemctl.calls"
+case ${1:-} in
+  is-active) cat "$STUB_LOG/state.${2:-}" 2>/dev/null || echo inactive; [[ -f $STUB_LOG/state.${2:-} ]] ;;
+  list-unit-files) cat "$STUB_LOG/enabled.list" 2>/dev/null || true ;;
+  *) exit 0 ;;
+esac
+EOS
+chmod +x "$STUBS/systemctl"
+# conf [LINE...]: a runners.env with all required settings plus the given extra lines.
+conf() {
+  : >"$T/runners.env"
+  local line
+  for line in GITHUB_OWNER=o GITHUB_REPO=r GITHUB_APP_ID=1 GITHUB_APP_INSTALLATION_ID=2 \
+    "GITHUB_APP_KEY_FILE=$T/app.pem" RUNNER_LABELS=self-hosted RUNNER_NAME_PREFIX=wsl \
+    "RUNNER_IMAGE=ghcr.io/o/i:1@sha256:$(printf '%064d' 1)" SLOT_CPUS=4 SLOT_MEMORY=5g "$@"; do
+    printf '%s\n' "$line" >>"$T/runners.env"
+  done
+}
+cfg() { ( . "$ROOT/install.sh"; RUNNERS_ENV=$T/runners.env SLOT_UNIT_CHANGED=0; configure_slots ); }
+started() { grep -qx "start gh-runner@$1.service" "$LOG/systemctl.calls" 2>/dev/null; }
+untouched() { [[ ! -e $LOG/systemctl.calls ]] || ! grep -qE '^(enable|start|disable)' "$LOG/systemctl.calls"; }
+
+reset; rm -f "$T/runners.env"
+run cfg
+check 'without runners.env nothing is enabled or started' untouched
+check 'and it says why' has <(printf '%s' "$out") 'slots stay disabled'
+reset; conf; sed -i '/^RUNNER_IMAGE=/d' "$T/runners.env"
+run cfg
+check 'a missing setting blocks the start' untouched
+check 'and names the setting' has <(printf '%s' "$out") 'RUNNER_IMAGE'
+reset; conf; sed -i 's/^RUNNER_IMAGE=.*/RUNNER_IMAGE=ghcr.io\/o\/i:1/' "$T/runners.env"
+run cfg
+check 'an image without a digest blocks the start' untouched
+reset; conf "GITHUB_APP_KEY_FILE=$T/missing.pem"
+run cfg
+check 'a missing App key file blocks the start' untouched
+reset; conf SLOT_COUNT=abc
+run cfg
+check 'a non-numeric SLOT_COUNT is an error' rc_is 1
+reset; conf
+run cfg
+check 'SLOT_COUNT defaults to 3 slots' bash -c "grep -qx 'start gh-runner@3.service' '$LOG/systemctl.calls' && ! grep -qx 'start gh-runner@4.service' '$LOG/systemctl.calls'"
+reset; conf SLOT_COUNT=2
+run cfg
+check 'slots 1..SLOT_COUNT are enabled and started' bash -c "started() { grep -qx \"start gh-runner@\$1.service\" '$LOG/systemctl.calls'; }; started 1 && started 2 && ! started 3"
+reset; conf SLOT_COUNT=2; echo active >"$LOG/state.gh-runner@1.service"
+run cfg
+check 'a running slot is never restarted' bash -c "! grep -qx 'start gh-runner@1.service' '$LOG/systemctl.calls' && grep -qx 'start gh-runner@2.service' '$LOG/systemctl.calls'"
+reset; conf SLOT_COUNT=2; printf 'gh-runner@.service static -\ngh-runner@1.service enabled enabled\ngh-runner@3.service enabled enabled\n' >"$LOG/enabled.list"
+run cfg
+check 'slots above a lowered SLOT_COUNT are disabled' has "$LOG/systemctl.calls" 'disable --now gh-runner@3.service'
+check 'and slots within the count are not' lacks "$LOG/systemctl.calls" 'disable --now gh-runner@1.service'
+reset; conf; printf 'GITHUB_REPO="quoted"\n' >>"$T/runners.env"
+check 'env_value takes the last value and strips quotes' test "$( . "$ROOT/install.sh"; RUNNERS_ENV=$T/runners.env; env_value GITHUB_REPO)" = quoted
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

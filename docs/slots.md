@@ -1,0 +1,112 @@
+# Runner slots: setup, acceptance and operations
+
+Human steps, run inside the `gh-runners` distro unless stated. Paste the output of
+`sudo scripts/check-phase3.sh` back after each step. Never paste the App key, a token, a JIT config
+or the output of `docker inspect` of a slot container: while a slot waits for a job, its container
+configuration holds the JIT config (`docker inspect` shows it to root and to the docker group).
+
+## 1. Prerequisites
+
+- The GitHub App exists, is installed only on your **private** repositories and its key is at
+  `/etc/gh-runners/app.pem` (`docs/github-app-setup.md`). Do not install it on the public
+  `gh-wsl-runners` repository.
+- The runner image is published (`docs/runner-image.md`). You need its pin: the `RUNNER_IMAGE=` line
+  from the job summary of the publishing workflow (`...:YYYY.MM.DD@sha256:<digest>`).
+- A private smoke-test repository created from `examples/runner-smoke/`, with the App installed.
+
+## 2. Configure
+
+```bash
+sudo install -d -m 0700 /etc/gh-runners
+sudo install -o root -g root -m 0600 config/runners.env.example /etc/gh-runners/runners.env
+sudo nano /etc/gh-runners/runners.env
+```
+
+Set `GITHUB_OWNER`, `GITHUB_REPO` (the private repository, name only), `GITHUB_APP_ID`,
+`GITHUB_APP_INSTALLATION_ID`, `RUNNER_IMAGE` (the pin, with the digest) and `SLOT_COUNT`. The other
+defaults fit the 32 GB budget in `CLAUDE.md`. Comments only on their own lines, no trailing
+comments.
+
+A slot can serve a different private repository: `/etc/gh-runners/slot-N.env` (root, `0600`) with
+`GITHUB_REPO=<name>`. It overrides `runners.env` for slot N.
+
+## 3. Deploy
+
+```bash
+git pull && sudo ./install.sh
+```
+
+`install.sh` installs the scripts and the unit, then enables and starts slots `1..SLOT_COUNT` only
+if `runners.env` is complete (it says what is missing otherwise). It never restarts a slot that is
+running, because that would kill its job. Check the state:
+
+```bash
+sudo scripts/check-phase3.sh
+```
+
+It reports PASS/FAIL for the installed files, the configuration (names only), the slot units, the
+containers (`--cpus`, `--memory`, privileged, volume on `/var/lib/docker`, pinned image) and the
+runners registered on GitHub, and saves the report under `/tmp`.
+
+## 4. Acceptance
+
+**4a. One slot, end to end.** Set `SLOT_COUNT=1` in `runners.env`, run `sudo ./install.sh`, then
+start the smoke test from any machine with `gh`:
+
+```bash
+gh workflow run runner-smoke-test --repo <owner>/runner-smoke
+```
+
+Watch it with `sudo journalctl -u gh-runner@1 -f -o cat`. Expected: one job runs and succeeds
+(`docker run` works inside it), the container exits, the slot registers a new runner with a new
+name (the epoch changes) and waits again. The other five jobs of the matrix stay queued.
+
+**4b. All slots.** Set `SLOT_COUNT=3`, run `sudo ./install.sh`, start the smoke test again.
+Expected: three jobs run at the same time on three different runner names and hostnames, three
+stay queued, `sudo scripts/check-phase3.sh` passes, and everything finishes as slots free up.
+
+**4c. Stopping a slot removes its registration.** List the registered runners, stop slot 1, list
+again (`wsl-1-...` must be gone within a few seconds), then start it again:
+
+```bash
+gh api repos/<owner>/<runner-smoke>/actions/runners --jq '.runners[].name'
+sudo systemctl stop gh-runner@1
+gh api repos/<owner>/<runner-smoke>/actions/runners --jq '.runners[].name'
+sudo systemctl start gh-runner@1
+```
+
+**4d. A public repository is refused.** Point slot 3 at this public repository, restart it and read
+the journal:
+
+```bash
+echo 'GITHUB_REPO=gh-wsl-runners' | sudo tee /etc/gh-runners/slot-3.env >/dev/null
+sudo chmod 600 /etc/gh-runners/slot-3.env
+sudo systemctl restart gh-runner@3
+sudo journalctl -u gh-runner@3 -n 20 -o cat
+systemctl show gh-runner@3 -p ActiveState,Result,ExecMainStatus
+```
+
+Expected: the slot ends in `failed` with `ExecMainStatus=78`, it is not restarted, and no runner
+appears for it. Because the App is not installed on this public repository, the refusal normally
+comes one step earlier, from the installation token request ("HTTP 404/422"), not from the
+`private` check; the `private` check itself is covered by `scripts/test-slots.sh`. Either way
+nothing is registered. Clean up:
+
+```bash
+sudo rm /etc/gh-runners/slot-3.env
+sudo systemctl reset-failed gh-runner@3
+sudo systemctl start gh-runner@3
+```
+
+## 5. Operations
+
+- **Change the count:** edit `SLOT_COUNT`, run `sudo ./install.sh`. Slots above the new count are
+  disabled and stopped (a running job on them ends).
+- **New image:** put the new pin into `RUNNER_IMAGE`. Each slot picks it up when it restarts after
+  its current job. Restarting a slot yourself ends its job.
+- **A slot stopped with exit code 78** needs a human: fix the cause (not private, App not installed
+  on that repository, bad `GITHUB_REPO`, key problem), then
+  `sudo systemctl reset-failed gh-runner@N && sudo systemctl start gh-runner@N`.
+- **Logs:** `sudo journalctl -u gh-runner@N -o cat`. They never contain tokens or JIT configs.
+- **Rate limits and outages** make a slot wait `FAILURE_BACKOFF_SEC` (or GitHub's `Retry-After`,
+  at most 5 minutes) and try again.
