@@ -1,0 +1,13 @@
+[Unit]
+Description=Prune the runner Docker daemon (keeps the pinned runner and mirror images)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+# RUNNER_IMAGE and MIRROR_IMAGE name the images to keep.
+EnvironmentFile=/etc/gh-runners/runners.env
+ExecStart=/usr/local/sbin/runners-prune.sh
+Nice=10
+PrivateTmp=yes
+NoNewPrivileges=yes

@@ -1,0 +1,29 @@
+[Unit]
+Description=Docker Hub pull-through cache on the runner daemon
+# docker.service is the runner daemon (inside the runners network namespace). Requires= also
+# restarts the mirror when the daemon restarts, which stops its container anyway.
+# The slots only order after this unit (gh-runner@.service): without the mirror their inner
+# daemons fall back to Docker Hub.
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+# MIRROR_IMAGE (pinned by digest) and MIRROR_ADDR come from here. systemd EnvironmentFile does not
+# allow trailing comments.
+EnvironmentFile=/etc/gh-runners/runners.env
+ExecStartPre=-/usr/bin/docker rm -f runners-mirror
+ExecStart=/usr/local/sbin/runners-mirror.sh
+ExecStopPost=-/usr/bin/docker rm -f runners-mirror
+Restart=always
+RestartSec=10
+# 78: MIRROR_IMAGE missing or not pinned, bad MIRROR_ADDR. Restarting cannot fix that.
+RestartPreventExitStatus=78
+# The docker CLI exits 143 when a stop reaches the container: a normal stop.
+SuccessExitStatus=143
+TimeoutStopSec=30
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

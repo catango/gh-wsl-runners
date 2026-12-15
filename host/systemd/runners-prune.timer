@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly prune of the runner Docker daemon
+
+[Timer]
+OnCalendar=Sun *-*-* 04:30:00
+# The distro is not always running: catch up at the next start instead of skipping the week.
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target
