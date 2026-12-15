@@ -49,7 +49,10 @@ Machine-specific facts live in `CLAUDE.local.md` (gitignored) when present.
 1. `runners-netns.service` creates network namespace `runners`, a veth pair
    (10.200.0.1/30 shared side, 10.200.0.2/30 namespace side) and NAT out via `eth0`.
    Its only footprint in the shared namespace is three iptables rules that use no Docker chain names.
-2. `docker.service` runs **inside** that namespace through a drop-in (`NetworkNamespacePath=`).
+2. `docker.service` runs **inside** that namespace through a drop-in that starts `dockerd` behind
+   `nsenter --net=/run/netns/runners`. It must not use `NetworkNamespacePath=`: systemd then gives
+   `dockerd` a private mount namespace, `containerd` cannot see the container root filesystems it
+   mounts, and every container fails with `executable file not found` (found on the real host).
    It has its own `docker0` (bip 172.31.0.1/24) and its own iptables. The Unix socket
    `/var/run/docker.sock` stays reachable from the shared namespace.
 3. `runners-mirror.service`: Docker Hub pull-through cache container on the runner daemon,
@@ -133,7 +136,11 @@ repo, the netns script, units, drop-in and `daemon.json`; enables `runners-netns
 Add `lint.yml` (hosted runners, `pull_request` + `push`, read-only).
 Acceptance:
 - `sudo ip netns exec runners curl -sI https://api.github.com | head -1` returns HTTP 200.
-- A container resolves github.com: `docker run --rm alpine nslookup github.com` (`busybox:latest` no longer ships `nslookup`; `scripts/check-phase1.sh` uses a pinned alpine). If not, add `"dns"` to `daemon.json`.
+- A container resolves github.com: `sudo docker run --rm alpine nslookup github.com`
+  (`scripts/check-phase1.sh` uses a pinned alpine). Verified on the host: no `"dns"` entry needed
+  with the WSL DNS tunnel. If it ever fails, add `"dns"` to `daemon.json`.
+- `dockerd` shares the host mount namespace (`readlink /proc/1/ns/mnt` equals
+  `readlink /proc/$(systemctl show docker -p MainPID --value)/ns/mnt`).
 - `sudo ip netns exec runners ip addr show docker0` shows 172.31.0.1.
 - `sudo iptables -S | grep 172.31` in the shared namespace prints nothing.
 - Restarting Docker in another distro does not break containers here, and vice versa.

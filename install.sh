@@ -17,7 +17,11 @@ DOCKER_KEY_URL='https://download.docker.com/linux/ubuntu/gpg'
 DOCKER_REPO_URL='https://download.docker.com/linux/ubuntu'
 DOCKER_SUITE='resolute'
 
-BASE_PACKAGES=(ca-certificates curl gnupg iproute2 iptables)
+# util-linux provides nsenter, which puts dockerd into the runners network namespace.
+BASE_PACKAGES=(ca-certificates curl gnupg iproute2 iptables util-linux)
+# The packaged dockerd command line. host/systemd/docker.service.d/netns.conf repeats it behind
+# nsenter, so a package that changes it must not be picked up silently.
+EXPECTED_DOCKER_EXECSTART='ExecStart=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock'
 DOCKER_PACKAGES=(docker-ce docker-ce-cli containerd.io)
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -157,6 +161,15 @@ install_docker() {
   apt-mark hold "${DOCKER_PACKAGES[@]}" >/dev/null
 }
 
+check_docker_unit() {
+  local fragment
+  fragment=$(systemctl show docker.service -p FragmentPath --value)
+  [[ -n $fragment && -r $fragment ]] || die 'cannot find the packaged docker.service'
+  grep -qxF "$EXPECTED_DOCKER_EXECSTART" "$fragment" \
+    || die "$fragment no longer has: $EXPECTED_DOCKER_EXECSTART
+       Update host/systemd/docker.service.d/netns.conf and EXPECTED_DOCKER_EXECSTART together."
+}
+
 start_docker() {
   local was_active=$1
   systemctl enable docker.service docker.socket >/dev/null 2>&1
@@ -184,13 +197,14 @@ main() {
   if systemctl is-active --quiet docker.service; then was_active=1; fi
 
   install_docker
+  check_docker_unit
   start_docker "$was_active"
 
   log 'Phase 1 install complete'
-  printf '    docker.service namespace: %s\n' \
-    "$(systemctl show docker.service -p NetworkNamespacePath --value)"
+  printf '    dockerd network namespace: %s\n' \
+    "$(ip netns identify "$(systemctl show docker.service -p MainPID --value)" 2>/dev/null || echo 'unknown')"
   printf '    docker %s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 'unreachable')"
-  printf '    next: run the Phase 1 acceptance checks from CLAUDE.md\n'
+  printf '    next: sudo scripts/check-phase1.sh\n'
 }
 
 main "$@"
