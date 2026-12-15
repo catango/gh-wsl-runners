@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Lint entry point, used locally and by .github/workflows/lint.yml.
-# Usage: scripts/lint.sh [all|shell|json|units|actions]   (default: all)
-# Tools: shellcheck, jq, systemd-analyze, actionlint (install locally with `mise install`).
+# Usage: scripts/lint.sh [all|shell|json|units|actions|docker]   (default: all)
+# Tools: shellcheck, jq, systemd-analyze, actionlint, hadolint (install locally with `mise install`).
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -68,6 +68,14 @@ lint_units() {
     /etc/systemd/system/docker.service
 }
 
+lint_docker() {
+  need hadolint
+  local files=()
+  mapfile -d '' files < <(list_files '*Dockerfile')
+  echo "hadolint: ${#files[@]} files"
+  ((${#files[@]} == 0)) || hadolint "${files[@]}"
+}
+
 lint_actions() {
   need actionlint
   local files=()
@@ -91,6 +99,7 @@ case "${1:-all}" in
   shell) lint_shell ;;
   json) lint_json ;;
   units) lint_units ;;
+  docker) lint_docker ;;
   actions)
     lint_actions
     lint_policy
@@ -99,11 +108,12 @@ case "${1:-all}" in
     lint_shell
     lint_json
     lint_units
+    lint_docker
     lint_actions
     lint_policy
     ;;
   *)
-    echo "usage: $0 [all|shell|json|units|actions]" >&2
+    echo "usage: $0 [all|shell|json|units|actions|docker]" >&2
     exit 2
     ;;
 esac

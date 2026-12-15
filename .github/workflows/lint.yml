@@ -38,3 +38,6 @@ jobs:
 
       - name: Workflows (actionlint)
         run: scripts/lint.sh actions
+
+      - name: Dockerfile (hadolint)
+        run: scripts/lint.sh docker

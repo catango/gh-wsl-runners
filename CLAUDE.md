@@ -116,15 +116,17 @@ Slot count and limits come from config, not code.
 | `slots/lib/jitconfig.sh` | **to implement** | Token → repo-level JIT config |
 | `slots/lib/slot-run.sh` | **to implement** | Guard, get JIT, `exec docker run` |
 | `slots/lib/slot-cleanup.sh` | **to implement** | Delete the slot's runner registration on stop |
-| `image/Dockerfile`, `image/entrypoint.sh` | **to implement** | Ubuntu 26.04 runner image with DinD |
+| `image/Dockerfile`, `image/entrypoint.sh` | drafted, built and smoke-tested locally (rootless Docker); not yet on the real host | Ubuntu 26.04 runner image with DinD |
 | `host/systemd/runners-mirror.service` | **to implement** | Pull-through cache container |
 | `host/systemd/runners-prune.{service,timer}` | **to implement** | Outer daemon image/volume pruning |
 | `install.sh` | Phase 1 drafted (netns, Docker); later phases extend | Idempotent deploy into `gh-runners` |
-| `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint joins in Phase 2) |
+| `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint included) |
 | `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
 | `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows | Creates the `gh-runners` distro with `wsl.exe` (cmd wrapper) and provisions it (wsl.conf, admin user, git, clone) |
 | `scripts/check-phase1.sh` | drafted | Host-side Phase 1 acceptance checks and diagnostics report (run as root in `gh-runners`) |
+| `.github/workflows/image-check.yml` | drafted | Build-only PR check of the image plus a privileged dind smoke test (read-only, no push) |
 | `.github/workflows/runner-image-build.yml` | **to implement** | Weekly + on-change image build and publish |
+| `scripts/test-image-jit.sh`, `docs/runner-image.md` | drafted | Manual image tests: inner dockerd smoke test and an end-to-end run with a JIT config from your own `gh` login |
 
 ## Implementation phases
 
@@ -249,7 +251,7 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
 ## Commands (dev distro)
 
 - `mise install` installs the lint tools pinned in `.mise.toml`.
-- `scripts/lint.sh [all|shell|json|units|actions]` runs the checks CI runs (shellcheck, `jq`,
+- `scripts/lint.sh [all|shell|json|units|actions|docker]` runs the checks CI runs (shellcheck, `jq`, hadolint,
   `systemd-analyze verify` on a staged root, actionlint, and a check that no workflow in this repo
   targets self-hosted runners). Keep it green before every commit.
 - Versions in `scripts/install-lint-tools.sh` (CI) and `.mise.toml` (local) must stay in step.

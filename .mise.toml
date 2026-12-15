@@ -4,4 +4,4 @@
 shellcheck = "0.10.0"
 actionlint = "1.7.12"
 jq = "1.7.1"
-# hadolint joins in Phase 2 with the Dockerfile.
+hadolint = "2.15.1"
