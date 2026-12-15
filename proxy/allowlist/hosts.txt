@@ -1,0 +1,12 @@
+# Hosts whose HTTPS traffic the proxy decrypts and caches.
+# Exact hostnames only, one per line, no wildcards, no subdomain dots.
+# This file is the single source for the Squid bump/cache ACLs AND the CA name constraints:
+# changing it requires a staged CA rotation (proxy/ca-rotate.sh).
+nodejs.org
+release-assets.githubusercontent.com
+objects.githubusercontent.com
+files.pythonhosted.org
+registry.npmjs.org
+repo.maven.apache.org
+static.rust-lang.org
+proxy.golang.org
