@@ -150,8 +150,8 @@ Slot count and limits come from config, not code.
 | `scripts/test-image-jit.sh`, `docs/runner-image.md` | drafted | Manual image tests: inner dockerd smoke test and an end-to-end run with a JIT config from your own `gh` login |
 | `docs/design/caching-proxy.md` | approved design | Phase 7 design; this file's Phase 7 section summarises it |
 | `proxy/squid.conf.template`, `proxy/allowlist/hosts.txt` | reviewed drafts, never run | Squid config (selective bump, cache rules) and the allowlist that drives both the bump/cache ACLs and the CA name constraints |
-| `proxy/Dockerfile`, `proxy/entrypoint.sh` | planned | Proxy image: `ubuntu:26.04` by digest, `squid-openssl`, runs as `proxy`; entrypoint renders the template, initialises ssl_db and cache dir |
-| `proxy/storeid-github-assets` (+ tests in `scripts/test-proxy.sh`) | planned | StoreID helper: query-less cache key for GitHub release-asset URLs only, `ERR` for everything else |
+| `proxy/Dockerfile`, `proxy/entrypoint.sh` | drafted, entrypoint tested with stub `squid`; image never built or run | Proxy image: `ubuntu:26.04` by digest, `squid-openssl`, runs as `proxy`; entrypoint renders the template, initialises ssl_db and cache dir |
+| `proxy/storeid-github-assets.sh` (installed as `storeid-github-assets`; tests in `scripts/test-proxy.sh`, part of `scripts/lint.sh`) | drafted, unit-tested; URL shapes not yet seen on the real host | StoreID helper: query-less cache key for GitHub release-asset URLs only, `ERR` for everything else |
 | `proxy/ca-rotate.sh`, `host/systemd/runners-proxy-ca.{service,timer}` | planned | Name-constrained CA generation and staged rotation (stage, activate, clean up); daily timer |
 | `host/systemd/runners-proxy.service` | planned | Runs the hardened proxy container on the runner daemon |
 | `proxy/proxy-stats.sh`, `scripts/check-phase7.sh`, `docs/proxy.md` | planned | Hit ratio and bytes per host from the journal; host-side report; setup, acceptance, operations |
@@ -388,7 +388,7 @@ per IP when unauthenticated. Advice for the private target repos (`docs/proxy.md
 lockfiles with hashes (`mise.lock`, npm integrity, `pip --require-hashes`, Gradle dependency
 verification) so a poisoned cache entry fails verification.
 
-Status: design only. Nothing of the planned files above exists yet except the two reviewed drafts.
+Status: step 1 done in the repo (image sources, StoreID helper, entrypoint, tests; nothing built or run on a host yet). Still to do: CI build, `squid -k parse` and publishing of the proxy image; CA rotation script and timer; `runners-proxy.service`, `install.sh` and config; slot wiring and the runner image entrypoint; `proxy-stats.sh`, `check-phase7.sh`, `docs/proxy.md`.
 
 ## Conventions
 
