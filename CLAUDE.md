@@ -274,6 +274,15 @@ Design notes (Phase 4):
 installs the App on it, and assigns all slots to it.
 Acceptance: with 3 slots, 3 jobs run, 3 queue, 6 distinct hostnames, `docker run` works in every job.
 
+**Status: complete** (2026-12-15). The private smoke repository exists (created from the template), the App is
+installed on it and all three slots are assigned to it, since Phase 3. The acceptance is what scenario 4b of
+`scripts/accept-phase3.sh` measures, and it passed twice on the real host (the smoke workflow, 6 matrix jobs):
+three jobs started in the same second on the three slots, the other three queued and started about 26 s
+later as the slots re-registered, 6 distinct runner names and 6 distinct container host names in each run, and
+every job succeeded, including its `docker run --rm hello-world` step. These runs were made before the mirror
+was enabled: once Phase 4 is accepted, run `sudo scripts/accept-phase3.sh 4b` again to confirm nothing changed
+with the mirror in the path.
+
 **Phase 6 – Demand-based assignment (optional, ask first).** Shared pool across `RUNNER_REPOS`:
 an idle slot polls queued jobs (`GET /repos/{owner}/{repo}/actions/runs?status=queued`, then the
 run's jobs filtered to `status=queued` and matching labels), registers a JIT runner on the repo
