@@ -253,8 +253,8 @@ Acceptance: second pull of a Docker Hub image inside a job is served by the mirr
 
 Status: scripts, units, `install.sh` step, `scripts/check-phase4.sh` and `docs/mirror.md` are written and
 tested with stubs; the acceptance runs on the real host (`docs/mirror.md`). The image is `registry` 3.1.3,
-pinned by digest in `MIRROR_IMAGE` (approved 2026-12-15; its release is 14 days old on 2026-12-17, so deploy
-from then on). 3.1.3 and 3.1.4 fix pull-through cache security issues that 3.1.2 lacks; move to 3.1.4 or
+pinned by digest in `MIRROR_IMAGE` (approved 2026-12-15; its image was pushed 2026-12-04, so it is 14 days
+old on 2026-12-18: deploy from then on). 3.1.3 and 3.1.4 fix pull-through cache security issues that 3.1.2 lacks; move to 3.1.4 or
 later once it is 14 days old.
 
 Design notes (Phase 4):
