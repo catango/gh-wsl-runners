@@ -116,7 +116,7 @@ Slot count and limits come from config, not code.
 | `slots/lib/jitconfig.sh` | **to implement** | Token → repo-level JIT config |
 | `slots/lib/slot-run.sh` | **to implement** | Guard, get JIT, `exec docker run` |
 | `slots/lib/slot-cleanup.sh` | **to implement** | Delete the slot's runner registration on stop |
-| `image/Dockerfile`, `image/entrypoint.sh` | built; inner-dockerd smoke test passed on the real host (2026-12-15); JIT end-to-end test pending | Ubuntu 26.04 runner image with DinD |
+| `image/Dockerfile`, `image/entrypoint.sh` | done: published, attested, tested on the real host and end to end with a JIT config (2026-12-15) | Ubuntu 26.04 runner image with DinD |
 | `host/systemd/runners-mirror.service` | **to implement** | Pull-through cache container |
 | `host/systemd/runners-prune.{service,timer}` | **to implement** | Outer daemon image/volume pruning |
 | `install.sh` | Phase 1 drafted (netns, Docker); later phases extend | Idempotent deploy into `gh-runners` |
@@ -125,7 +125,7 @@ Slot count and limits come from config, not code.
 | `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows | Creates the `gh-runners` distro with `wsl.exe` (cmd wrapper) and provisions it (wsl.conf, admin user, git, clone) |
 | `scripts/check-phase1.sh` | drafted | Host-side Phase 1 acceptance checks and diagnostics report (run as root in `gh-runners`) |
 | `.github/workflows/image-check.yml` | drafted | Build-only PR check of the image plus a privileged dind smoke test (read-only, no push) |
-| `.github/workflows/runner-image-build.yml` | drafted | Weekly + on-change image build, push, smoke test of the pushed digest, provenance attestation, digest in the job summary |
+| `.github/workflows/runner-image-build.yml` | done, ran from main | Weekly + on-change image build, push, smoke test of the pushed digest, provenance attestation, digest in the job summary |
 | `scripts/smoke-image.sh` | drafted | Image smoke test shared by `image-check.yml` and the publishing workflow |
 | `scripts/test-image-jit.sh`, `docs/runner-image.md` | drafted | Manual image tests: inner dockerd smoke test and an end-to-end run with a JIT config from your own `gh` login |
 
@@ -169,6 +169,22 @@ generates a build provenance attestation; prints the digest in the job summary.
 Acceptance: package is public; `docker pull` works without login; `gh attestation verify
 oci://ghcr.io/<owner>/runner-ubuntu-26.04@<digest> --owner <owner>` succeeds; image runs a manual
 JIT config locally and `docker info` works inside.
+
+**Status: complete** (2026-12-15). Verified: the publishing workflow ran from `main` (push, smoke test of
+the pushed digest, provenance attestation); package public; `docker pull` by digest works without a login;
+`gh attestation verify` succeeds (built by `runner-image-build.yml` on a GitHub-hosted runner); a manual JIT
+run via `scripts/test-image-jit.sh` took one job in the private smoke repo, `docker run` worked inside it, the
+container exited and the runner registration disappeared. Inner dockerd on the real host: cgroup v2 with all
+controllers delegated, inner `--memory` container, DNS and iptables fine. Harmless `dockerd` log lines:
+containerd config migration notice and `failed check for fsverity support`.
+
+Notes from Phase 2:
+- The host has no buildx plugin, so `docker build` there uses the legacy builder: no `COPY --chmod` and other
+  BuildKit-only Dockerfile features.
+- `gh attestation verify` prints nothing on success when stdout is not a terminal: check the exit code or
+  use `--format json`. It needs `gh` 2.49 or newer (the Debian `gh` in the dev distro is too old; use
+  `mise exec gh@<version> -- gh ...`).
+- Same-day rebuilds move the `YYYY.MM.DD` tag; the digest is the identity. The host pins tag and digest.
 
 **Phase 3 – Slots.** Implement the `slots/lib/*.sh` scripts and finish the unit.
 Requirements:
