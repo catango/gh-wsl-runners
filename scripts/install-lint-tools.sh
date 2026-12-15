@@ -8,6 +8,8 @@ SHELLCHECK_VERSION='0.10.0'
 SHELLCHECK_SHA256='6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87'
 ACTIONLINT_VERSION='1.7.12'
 ACTIONLINT_SHA256='8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+HADOLINT_VERSION='2.15.1'
+HADOLINT_SHA256='c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507'
 
 dest=${1:?usage: install-lint-tools.sh DEST_DIR}
 work=$(mktemp -d)
@@ -31,5 +33,10 @@ fetch "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSI
 tar -xzf "$work/actionlint.tar.gz" -C "$work" actionlint
 install -m 755 "$work/actionlint" "$dest/actionlint"
 
+fetch "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64" \
+  "$HADOLINT_SHA256" hadolint
+install -m 755 "$work/hadolint" "$dest/hadolint"
+
 "$dest/shellcheck" --version | sed -n 2p
 "$dest/actionlint" -version | head -1
+"$dest/hadolint" --version

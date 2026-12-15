@@ -1,0 +1,74 @@
+name: image-check
+
+# Build-only check of the runner image for pull requests: nothing is pushed, nothing is signed.
+# Publishing is a separate workflow that only runs on main, on a schedule, or by hand.
+
+on:
+  pull_request:
+    paths:
+      - 'image/**'
+      - '.github/workflows/image-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: image
+          push: false
+          load: true
+          provenance: false
+          sbom: false
+          tags: runner-image:ci
+
+      - name: Installed tools and versions
+        run: |
+          docker run --rm --entrypoint bash runner-image:ci -c '
+            set -euo pipefail
+            /home/runner/actions-runner/bin/Runner.Listener --version
+            docker --version
+            docker buildx version
+            docker compose version
+            gh --version | head -1
+            git --version
+            git lfs version
+            python3 --version
+            id runner
+            sudo -u runner sudo -n true
+          '
+
+      - name: Inner dockerd starts (privileged, volume on /var/lib/docker)
+        run: |
+          set -o pipefail
+          docker run --rm --privileged -v /var/lib/docker runner-image:ci \
+            bash -c 'docker info --format "server={{.ServerVersion}} driver={{.Driver}} cgroup={{.CgroupDriver}}/{{.CgroupVersion}}" && docker network create smoke && docker network rm smoke' 2>&1 | tee dind.log
+          # cpu, memory and pids must be delegated to the inner dockerd, or --cpus/--memory break.
+          if grep -E 'could not delegate cgroup controller (cpu|memory|pids)\b' dind.log; then
+            echo 'cgroup delegation failed' >&2
+            exit 1
+          fi
+
+      - name: Entrypoint refuses to run without a JIT config
+        run: |
+          if docker run --rm --privileged -v /var/lib/docker runner-image:ci; then
+            echo 'expected the entrypoint to fail without JITCONFIG' >&2
+            exit 1
+          fi
