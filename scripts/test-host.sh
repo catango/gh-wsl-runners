@@ -349,6 +349,40 @@ check 'a prefix such as env is retried as a whole' bash -c "[[ $rc == 0 && \$(wc
 unset APT_FAILS
 check 'install.sh runs every apt-get through apt_retry' bash -c "! grep -nE '^[[:space:]]*(DEBIAN_FRONTEND=[^ ]+ )?apt-get ' '$ROOT/install.sh'"
 
+# --- host/bootstrap-distro.sh upgrade and unattended upgrades ------------------------------------
+echo 'host/bootstrap-distro.sh (upgrade_system, configure_unattended_upgrades)'
+AC=$T/apt.conf.d
+export GH_RUNNERS_APT_CONF_DIR=$AC
+# shellcheck disable=SC1090  # BOOT is a path variable
+bs() { ( . "$BOOT"; APT_RETRY_SLEEP=0 "$@" ); }
+reset; rm -rf "$AC"; unset APT_FAILS
+run bs upgrade_system
+check 'upgrade_system updates the index, then full-upgrades' bash -c "[[ $rc == 0 ]] && sed -n 1p '$LOG/apt.calls' | grep -qx 'update -qq' && sed -n 2p '$LOG/apt.calls' | grep -q '^full-upgrade -y'"
+check 'it keeps locally changed config files' bash -c "grep -q 'force-confold' '$LOG/apt.calls'"
+reset; export APT_FAILS=1
+run bs upgrade_system
+check 'a mirror hiccup during the upgrade is retried' bash -c "[[ $rc == 0 ]] && [[ \$(grep -c '^update' '$LOG/apt.calls') == 2 ]]"
+unset APT_FAILS
+reset; export APT_FAILS=99
+run bs upgrade_system
+check 'a mirror that stays broken fails the upgrade' bash -c "[[ $rc == 1 ]]"
+unset APT_FAILS
+reset; rm -rf "$AC"
+run bs configure_unattended_upgrades
+check 'unattended upgrades are switched on' bash -c "[[ $rc == 0 ]] && grep -qx 'APT::Periodic::Unattended-Upgrade \"1\";' '$AC/20auto-upgrades' && grep -qx 'APT::Periodic::Update-Package-Lists \"1\";' '$AC/20auto-upgrades'"
+check 'Docker and containerd are blacklisted' bash -c "for p in docker-ce docker-ce-cli containerd.io; do grep -qx \"  \\\"\$p\\\";\" '$AC/52gh-runners-unattended-upgrades' || exit 1; done"
+check 'there is never an automatic reboot' bash -c "grep -qx 'Unattended-Upgrade::Automatic-Reboot \"false\";' '$AC/52gh-runners-unattended-upgrades'"
+check 'the files are 0644' bash -c "[[ \$(stat -c %a '$AC/20auto-upgrades') == 644 && \$(stat -c %a '$AC/52gh-runners-unattended-upgrades') == 644 ]]"
+reset
+run bs configure_unattended_upgrades
+check 'a second run changes nothing and says nothing about files' bash -c "[[ $rc == 0 ]] && ! grep -q '^==> wrote' <<<\"$out\""
+printf 'junk\n' >"$AC/20auto-upgrades"
+run bs configure_unattended_upgrades
+check 'a changed file is put back' bash -c "grep -qx 'APT::Periodic::Unattended-Upgrade \"1\";' '$AC/20auto-upgrades'"
+check 'the package is installed by provisioning' bash -c "grep -qE '^PACKAGES=\(.*unattended-upgrades' '$BOOT'"
+check 'provision upgrades and configures unattended upgrades after installing packages, before the user' bash -c "sed -n '/^provision() {/,/^}/p' '$BOOT' | grep -v '^ *#' | tr -s ' \n' ' ' | grep -q 'install_packages upgrade_system configure_unattended_upgrades ensure_admin_user'"
+unset GH_RUNNERS_APT_CONF_DIR
+
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
