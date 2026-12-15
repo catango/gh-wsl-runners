@@ -1,0 +1,26 @@
+name: runner-smoke-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    runs-on: [self-hosted, wsl-ubuntu-26.04]
+    steps:
+      - name: Identify runner
+        run: |
+          echo "job ${{ matrix.n }} on $HOSTNAME ($RUNNER_NAME)"
+          grep PRETTY_NAME /etc/os-release
+          nproc
+          free -h
+      - name: Docker inside the job
+        run: |
+          docker info --format '{{.ServerVersion}} {{.Driver}}'
+          docker run --rm hello-world

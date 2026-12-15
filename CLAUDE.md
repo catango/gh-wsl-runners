@@ -1,0 +1,217 @@
+# gh-wsl-runners
+
+Ephemeral, parallel GitHub Actions self-hosted runners for **private repositories**,
+running in a dedicated WSL2 distro on a Windows host.
+**This repository is public.** It holds the code and builds the runner image; it never runs jobs
+on self-hosted runners. Read this whole file before changing anything.
+Machine-specific facts live in `CLAUDE.local.md` (gitignored) when present.
+
+## Goals (non-negotiable)
+
+- **Private repos only.** Runners register per repository (personal-account model: no org,
+  no runner groups). The slot scripts must **refuse to register** on a repository that is not
+  private, checked through the API before every registration.
+- **Ephemeral.** Every job runs in a fresh container that is destroyed afterwards, including its
+  Docker state. Only the registry mirror and a read-only tool cache survive between jobs.
+- **Parallel.** A fixed number of slots (default 3), set by config.
+- **Tooling close to `ubuntu-latest`**, which is Ubuntu 26.04 since the Oct–Nov 2026 migration.
+  Full parity with GitHub's VM image is not a goal; parity for the tools our workflows use is.
+
+## Public repository rules
+
+- **No self-hosted runners for this repo.** No workflow here uses `self-hosted` or
+  `wsl-ubuntu-26.04` labels. The GitHub App is not installed on this repo, and the slot guard would
+  refuse it anyway. The smoke test lives in a separate private repo (template in `examples/`).
+- **Workflows run on GitHub-hosted runners only.** Top-level `permissions: contents: read`.
+  Publishing jobs trigger only on `push` to `main`, `schedule` and `workflow_dispatch`, and are the
+  only jobs with `packages: write` / `id-token: write` / `attestations: write`.
+  `pull_request` is allowed for lint jobs with read-only permissions. Never `pull_request_target`.
+  Pin every action by full commit SHA.
+- **Nothing environment-specific in committed files.** No account or repo names, App or
+  installation IDs, hostnames, employer or device details. Use placeholders such as `<owner>`;
+  real values belong in `/etc/gh-runners/*.env` on the host or in `CLAUDE.local.md`.
+- **The runner image is public.** Never bake tokens, keys, internal URLs or personal config into it.
+
+## Environment constraints
+
+- Windows host **without PowerShell**. Windows-side steps use `cmd.exe` or the GUI and are done by
+  the human (`docs/windows-host-setup.md`). Never generate PowerShell.
+- All WSL2 distros share **one VM**: one kernel, one memory cap from `.wslconfig`, and **one network
+  namespace**. The runner distro must coexist with other distros that may run their own
+  Docker Engine. No Docker Desktop.
+- Direct internet access assumed. No proxy, no TLS inspection.
+- Runner host: distro `gh-runners` (Ubuntu 26.04, systemd enabled).
+- Development (this repo, Claude Code) happens in a **separate dev distro**. Deployment is
+  `git pull` + `sudo ./install.sh` inside `gh-runners`, run by the human.
+
+## Architecture
+
+1. `runners-netns.service` creates network namespace `runners`, a veth pair
+   (10.200.0.1/30 shared side, 10.200.0.2/30 namespace side) and NAT out via `eth0`.
+   Its only footprint in the shared namespace is three iptables rules that use no Docker chain names.
+2. `docker.service` runs **inside** that namespace through a drop-in (`NetworkNamespacePath=`).
+   It has its own `docker0` (bip 172.31.0.1/24) and its own iptables. The Unix socket
+   `/var/run/docker.sock` stays reachable from the shared namespace.
+3. `runners-mirror.service`: Docker Hub pull-through cache container on the runner daemon,
+   published on `172.31.0.1:5000`.
+4. `gh-runner@N.service`: each slot is assigned to **one private repository**. Each start mints a
+   GitHub App installation token, verifies the repository is private, requests a repo-level JIT
+   runner config, and runs one `--privileged` container (runner + its own `dockerd`, i.e. DinD)
+   with `--rm`, an anonymous volume on `/var/lib/docker`, and `--cpus`/`--memory` limits.
+   The runner takes one job and exits; the container and its Docker state are removed;
+   systemd restarts the slot with a new JIT config.
+5. The runner image is built **here, on GitHub-hosted runners**, published as a public package
+   `ghcr.io/<owner>/runner-ubuntu-26.04`, and pulled by the host **pinned by digest**. Nothing
+   changes on the host until the human updates the digest in `runners.env`.
+
+### Repository assignment
+
+A repo-level runner only takes jobs from the repository it registered to.
+
+- **Now (Phase 3): static assignment.** `GITHUB_REPO` in `/etc/gh-runners/runners.env` is the
+  default for all slots; `/etc/gh-runners/slot-N.env` overrides it for slot N.
+- **Later, only if needed (Phase 6): demand-based assignment.** See Phase 6.
+
+### Decisions already made (ask before revisiting)
+
+| Decision | Reason |
+|---|---|
+| Public code/image repo, private target repos | Free hosted builds, no pull credential on the host; runners still serve private repos only. |
+| Image pinned by digest on the host | A compromised build in the public repo cannot silently change what runners execute. |
+| Repository-level runners, static slot-to-repo assignment | Personal accounts have no org-level runners or runner groups. |
+| Private-repo guard in code | Runner groups normally block public repos; without them, the scripts enforce it. |
+| GitHub App, installed on selected private repos only | Short-lived tokens, scoped to chosen repos. |
+| Fixed systemd slots, no autoscaler | Memory caps parallelism anyway. Avoids a third-party autoscaler holding credentials and the scale set API still in public preview. Uses only the GA JIT REST API. |
+| No Kubernetes / k3s | Overhead without benefit on a single node. |
+| Docker Engine, not Podman | Workflows rely on Docker: `container:`, `services:`, `docker build`, Docker container actions. |
+| DinD inside each runner container, not the host socket | Parallel jobs must not share daemon state. One `--memory` limit covers runner and its `dockerd`. |
+| Dedicated network namespace for the runner `dockerd` | Two `dockerd` instances in the shared WSL namespace fight over `docker0` and Docker's iptables chains. |
+| Default WSL NAT networking (not mirrored) | Does not change behaviour for other distros; keeps listeners off the LAN. |
+
+### Resource budget (example for a 32 GB host)
+
+`.wslconfig`: `memory=22GB`, `processors=14`, `swap=8GB`. Per slot: `--cpus 4 --memory 5g`.
+3 slots = 15 GB; platform (kernel, dockerd, mirror) ~3 GB; remainder covers other distros.
+Slot count and limits come from config, not code.
+
+## Repository map
+
+| Path | Status | Purpose |
+|---|---|---|
+| `host/runners-netns.sh` | drafted, reviewed | Idempotent netns + veth + NAT setup |
+| `host/systemd/runners-netns.service` | drafted, reviewed | Oneshot unit running the script |
+| `host/systemd/docker.service.d/netns.conf` | drafted, reviewed | Moves `dockerd` into the namespace |
+| `host/docker/daemon.json` | drafted, reviewed | Runner daemon config (bip, pools, logs) |
+| `image/docker-daemon.json` | drafted, reviewed | Inner DinD daemon config (mirror) |
+| `slots/systemd/gh-runner@.service` | draft | Slot template unit with per-slot override file |
+| `config/runners.env.example` | drafted | Shared settings; real file at `/etc/gh-runners/runners.env` |
+| `config/slot.env.example` | drafted | Per-slot override; real files at `/etc/gh-runners/slot-N.env` |
+| `examples/runner-smoke/` | drafted | Template for the **private** smoke-test repo |
+| `docs/*.md` | drafted | Windows-side setup, GitHub App setup, repo settings |
+| `slots/lib/app-token.sh` | **to implement** | GitHub App JWT → installation token |
+| `slots/lib/repo-guard.sh` | **to implement** | Fail unless the slot's repo is private and the App can access it |
+| `slots/lib/jitconfig.sh` | **to implement** | Token → repo-level JIT config |
+| `slots/lib/slot-run.sh` | **to implement** | Guard, get JIT, `exec docker run` |
+| `slots/lib/slot-cleanup.sh` | **to implement** | Delete the slot's runner registration on stop |
+| `image/Dockerfile`, `image/entrypoint.sh` | **to implement** | Ubuntu 26.04 runner image with DinD |
+| `host/systemd/runners-mirror.service` | **to implement** | Pull-through cache container |
+| `host/systemd/runners-prune.{service,timer}` | **to implement** | Outer daemon image/volume pruning |
+| `install.sh` | **to implement** | Idempotent deploy into `gh-runners` |
+| `.github/workflows/lint.yml` | **to implement** | shellcheck, actionlint, hadolint, unit checks on hosted runners |
+| `.github/workflows/runner-image-build.yml` | **to implement** | Weekly + on-change image build and publish |
+
+## Implementation phases
+
+Work one phase at a time. Each phase ends with its acceptance checks passing on the real host
+(the human runs privileged commands and pastes output back).
+
+**Phase 1 – Host networking, Docker, lint CI.** `install.sh` installs Docker Engine from Docker's apt
+repo, the netns script, units, drop-in and `daemon.json`; enables `runners-netns` and `docker`.
+Add `lint.yml` (hosted runners, `pull_request` + `push`, read-only).
+Acceptance:
+- `sudo ip netns exec runners curl -sI https://api.github.com | head -1` returns HTTP 200.
+- `docker run --rm busybox nslookup github.com` resolves. If not, add `"dns"` to `daemon.json`.
+- `sudo ip netns exec runners ip addr show docker0` shows 172.31.0.1.
+- `sudo iptables -S | grep 172.31` in the shared namespace prints nothing.
+- Restarting Docker in another distro does not break containers here, and vice versa.
+- `lint.yml` passes on GitHub.
+
+**Phase 2 – Runner image and publishing.** `FROM ubuntu:26.04`. Pinned Actions runner release with
+SHA-256 check; Docker Engine, containerd, buildx and compose for the inner daemon; user `runner`
+with passwordless sudo (matches hosted runners); baseline tools: build-essential, git, git-lfs,
+curl, jq, unzip, zip, gh, python3, pip, openssl, netcat. Optional: `pwsh` (Linux), language
+runtimes via `/opt/hostedtoolcache`. `entrypoint.sh` starts `dockerd`, waits for it, then
+`exec ./run.sh --jitconfig "$JITCONFIG"`. Inner daemon uses `image/docker-daemon.json`.
+`runner-image-build.yml`: hosted runner, triggers `push` to `main` (paths `image/**`), weekly
+`schedule`, `workflow_dispatch`; tags `YYYY.MM.DD` plus `sha-<commit>`; pushes with `GITHUB_TOKEN`;
+generates a build provenance attestation; prints the digest in the job summary.
+Acceptance: package is public; `docker pull` works without login; `gh attestation verify
+oci://ghcr.io/<owner>/runner-ubuntu-26.04@<digest> --owner <owner>` succeeds; image runs a manual
+JIT config locally and `docker info` works inside.
+
+**Phase 3 – Slots.** Implement the `slots/lib/*.sh` scripts and finish the unit.
+Requirements:
+- Slot repo = `GITHUB_REPO` after loading `runners.env` then `slot-N.env`.
+- Before every registration, `repo-guard.sh` calls `GET /repos/{owner}/{repo}` and exits with code
+  78 unless `private` is `true` (`RestartPreventExitStatus=78` stops the slot); log the reason.
+- JIT config never in unit files, environment of long-lived processes, or logs. Pass it to
+  `docker run` via `--env-file` from a `0600` file under `/run/gh-runners/`, deleted right after start.
+- Runner name: `${RUNNER_NAME_PREFIX}-${SLOT}-$(date +%s)`; record runner id and repo in
+  `/run/gh-runners/slot-${SLOT}.id` for cleanup.
+- Container name `gh-runner-${SLOT}`; remove a leftover container before starting.
+- API errors and rate limits back off via systemd `RestartSec` and `StartLimit*`, no tight loops.
+Acceptance: one slot completes a job end to end; then all slots; `systemctl stop gh-runner@1`
+removes its registration; pointing a slot at a public repo (e.g. this one) stops the slot with the
+guard message and registers nothing.
+
+**Phase 4 – Mirror and housekeeping.** Official `registry` image, pinned, with
+`REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io`, data on a named volume, published on
+`172.31.0.1:5000`. Weekly prune timer for the outer daemon (keep the pinned runner image).
+Acceptance: second pull of a Docker Hub image inside a job is served by the mirror.
+
+**Phase 5 – Smoke test.** The human creates a **private** repo from `examples/runner-smoke/`,
+installs the App on it, and assigns all slots to it.
+Acceptance: with 3 slots, 3 jobs run, 3 queue, 6 distinct hostnames, `docker run` works in every job.
+
+**Phase 6 – Demand-based assignment (optional, ask first).** Shared pool across `RUNNER_REPOS`:
+an idle slot polls queued jobs (`GET /repos/{owner}/{repo}/actions/runs?status=queued`, then the
+run's jobs filtered to `status=queued` and matching labels), registers a JIT runner on the repo
+with the oldest matching job, and deregisters it if no job is taken within a timeout. Poll about
+every 15 s per slot with conditional requests (ETag). The private guard still runs per registration.
+
+## Conventions
+
+- Bash: `#!/usr/bin/env bash`, `set -euo pipefail`, `shellcheck`-clean, idempotent.
+- Systemd units must pass `systemd-analyze verify`. Workflows must pass `actionlint`.
+  Dockerfile must pass `hadolint`.
+- Pin every external version (apt repo packages where practical, runner release, base images by tag
+  **and** digest, actions by commit SHA). Choose releases at least 14 days old.
+- All tunables come from `/etc/gh-runners/runners.env` and `/etc/gh-runners/slot-N.env`
+  (templates in `config/`). systemd `EnvironmentFile` does not allow trailing comments.
+- Logs go to the journal. Never print tokens, JIT configs or key material.
+
+## Boundaries for Claude Code
+
+- Do **not** run `sudo` or anything that changes the host. Write the code and the exact commands;
+  the human runs them inside `gh-runners`.
+- Do **not** read, create or print private keys or tokens. The App key lives only at
+  `/etc/gh-runners/app.pem` (root, `0600`) in the `gh-runners` distro.
+- Do **not** commit anything from `CLAUDE.local.md` or real config values.
+- Do **not** touch Windows-side configuration or other WSL distros. No PowerShell.
+- Ask before `git push`, before adding a new external dependency, and before changing any
+  decision in the table above.
+
+## API reference (repository scope)
+
+- Installation token: sign a JWT (RS256, `iat` = now − 60 s, `exp` ≤ now + 10 min, `iss` = App ID or
+  Client ID), then `POST /app/installations/{installation_id}/access_tokens`. Optionally narrow the
+  token with `repositories: [<slot repo>]`.
+- Private check: `GET /repos/{owner}/{repo}` → `private` must be `true`.
+- JIT config: `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig`
+  with `name`, `runner_group_id: 1` (Default group), `labels`, `work_folder`.
+  Response: `runner.id`, `encoded_jit_config`.
+- Remove runner: `DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}`.
+- App permissions: repository **Administration: read & write** only (Metadata read is implicit).
+  It also covers repository settings, so the key is a high-value secret.
+- GitHub removes offline ephemeral runners automatically after one day; cleanup on stop just keeps
+  the list tidy.

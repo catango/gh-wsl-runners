@@ -1,0 +1,10 @@
+# Secrets and real config never go into git
+*.pem
+*.key
+config/runners.env
+.env
+.env.*
+
+# Local, machine-specific context
+CLAUDE.local.md
+.claude/settings.local.json

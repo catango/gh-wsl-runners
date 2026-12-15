@@ -1,0 +1,11 @@
+[Unit]
+Description=Network namespace for the GitHub runner Docker daemon
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/runners-netns.sh
+
+[Install]
+WantedBy=multi-user.target

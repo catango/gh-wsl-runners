@@ -1,0 +1,26 @@
+# DRAFT: finish in Phase 3 (see CLAUDE.md).
+[Unit]
+Description=Ephemeral GitHub Actions runner slot %i
+Requires=docker.service
+After=docker.service runners-mirror.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+EnvironmentFile=/etc/gh-runners/runners.env
+EnvironmentFile=-/etc/gh-runners/slot-%i.env
+RuntimeDirectory=gh-runners
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStartPre=-/usr/bin/docker rm -f gh-runner-%i
+ExecStart=/usr/local/lib/gh-runners/slot-run.sh %i
+ExecStopPost=-/usr/local/lib/gh-runners/slot-cleanup.sh %i
+Restart=always
+# Exit code used by repo-guard.sh when the repo is not private: do not restart
+RestartPreventExitStatus=78
+RestartSec=5
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target
