@@ -111,11 +111,13 @@ Slot count and limits come from config, not code.
 | `config/slot.env.example` | drafted | Per-slot override; real files at `/etc/gh-runners/slot-N.env` |
 | `examples/runner-smoke/` | drafted | Template for the **private** smoke-test repo |
 | `docs/*.md` | drafted | Windows-side setup, GitHub App setup, repo settings |
-| `slots/lib/app-token.sh` | **to implement** | GitHub App JWT → installation token |
-| `slots/lib/repo-guard.sh` | **to implement** | Fail unless the slot's repo is private and the App can access it |
-| `slots/lib/jitconfig.sh` | **to implement** | Token → repo-level JIT config |
-| `slots/lib/slot-run.sh` | **to implement** | Guard, get JIT, `exec docker run` |
-| `slots/lib/slot-cleanup.sh` | **to implement** | Delete the slot's runner registration on stop |
+| `slots/lib/app-token.sh` | drafted, unit-tested with stubs, not yet run on the host | GitHub App JWT → installation token |
+| `slots/lib/repo-guard.sh` | drafted, unit-tested with stubs, not yet run on the host | Fail unless the slot's repo is private and the App can access it |
+| `slots/lib/jitconfig.sh` | drafted, unit-tested with stubs, not yet run on the host | Token → repo-level JIT config |
+| `slots/lib/slot-run.sh` | drafted, unit-tested with stubs, not yet run on the host | Guard, get JIT, `exec docker run` |
+| `slots/lib/slot-cleanup.sh` | drafted, unit-tested with stubs, not yet run on the host | Delete the slot's runner registration on stop |
+| `slots/lib/common.sh` | drafted, unit-tested | Shared helpers: API calls (Authorization on stdin, no redirects), exit-code classes (0 / 1 transient / 78 config), backoff |
+| `scripts/test-slots.sh` | drafted | Tests of `slots/lib/*.sh` with stub `curl` and `docker` (part of `scripts/lint.sh`, runs in CI) |
 | `image/Dockerfile`, `image/entrypoint.sh` | done: published, attested, tested on the real host and end to end with a JIT config (2026-12-15) | Ubuntu 26.04 runner image with DinD |
 | `host/systemd/runners-mirror.service` | **to implement** | Pull-through cache container |
 | `host/systemd/runners-prune.{service,timer}` | **to implement** | Outer daemon image/volume pruning |
@@ -276,7 +278,7 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
 ## Commands (dev distro)
 
 - `mise install` installs the lint tools pinned in `.mise.toml`.
-- `scripts/lint.sh [all|shell|json|units|actions|docker]` runs the checks CI runs (shellcheck, `jq`, hadolint,
+- `scripts/lint.sh [all|shell|json|units|actions|docker|test]` runs the checks CI runs (shellcheck, `jq`, hadolint, the slot script tests,
   `systemd-analyze verify` on a staged root, actionlint, and a check that no workflow in this repo
   targets self-hosted runners). Keep it green before every commit.
 - Versions in `scripts/install-lint-tools.sh` (CI) and `.mise.toml` (local) must stay in step.
