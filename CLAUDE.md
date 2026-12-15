@@ -119,6 +119,7 @@ Slot count and limits come from config, not code.
 | `install.sh` | Phase 1 drafted (netns, Docker); later phases extend | Idempotent deploy into `gh-runners` |
 | `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint joins in Phase 2) |
 | `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
+| `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows | Creates the `gh-runners` distro with `wsl.exe` (cmd wrapper) and provisions it (wsl.conf, admin user, git, clone) |
 | `scripts/check-phase1.sh` | drafted | Host-side Phase 1 acceptance checks and diagnostics report (run as root in `gh-runners`) |
 | `.github/workflows/runner-image-build.yml` | **to implement** | Weekly + on-change image build and publish |
 
@@ -245,6 +246,7 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
   `systemd-analyze verify` on a staged root, actionlint, and a check that no workflow in this repo
   targets self-hosted runners). Keep it green before every commit.
 - Versions in `scripts/install-lint-tools.sh` (CI) and `.mise.toml` (local) must stay in step.
+- Create the runner distro (human, Windows `cmd.exe`): `gh-runners.cmd setup <repo-url>`. `*.cmd` files must stay CRLF (`.gitattributes`); `host/bootstrap-distro.sh` is the Linux side.
 - Deploy (human, inside `gh-runners`): `git pull && sudo ./install.sh`. Docker Engine is pinned in
   `install.sh` and held with `apt-mark hold`; change the pins there to upgrade.
 - Phase 1 acceptance (human, inside `gh-runners`, after `install.sh`): `sudo scripts/check-phase1.sh`.
