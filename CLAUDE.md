@@ -222,9 +222,10 @@ guard message and registers nothing.
 Notes from Phase 3:
 - GitHub does not let you download an App private key again. A bad key file means generating a new key in
   the App settings. `app-token.sh` refuses a key file that group or others can read (exit 78).
-- A deliberate `systemctl stop gh-runner@N` leaves the unit `failed` (`docker run` exits 143 on SIGTERM and
-  the unit does not list that as success). Cleanup still runs and the slot starts again normally; it only
-  looks alarming in `systemctl status` and in `scripts/check-phase3.sh`.
+- A deliberate `systemctl stop gh-runner@N` left the unit `failed` (`docker run` exits 143 on SIGTERM and
+  the unit did not list that as success). Cleanup still ran and the slot started again normally; it only
+  looked alarming in `systemctl status` and in `scripts/check-phase3.sh`. The unit now has
+  `SuccessExitStatus=143`; `scripts/accept-phase3.sh 4c` checks the result (inactive, `Result=success`).
 
 Design notes (Phase 3):
 - Exit codes of the slot scripts: 0 ok; 1 transient (network, 5xx, rate limit), after sleeping

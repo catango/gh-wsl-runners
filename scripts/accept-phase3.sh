@@ -340,6 +340,11 @@ scenario_4c() {
   pass "slot 1 is listening as $name"
   since=$(now)
   systemctl stop gh-runner@1.service
+  if [[ $(slot_prop 1 ActiveState) == inactive && $(slot_prop 1 Result) == success ]]; then
+    pass 'a deliberate stop ends the unit inactive with Result=success (not failed)'
+  else
+    fail "after a deliberate stop the unit is $(slot_prop 1 ActiveState) with Result=$(slot_prop 1 Result), expected inactive and success"
+  fi
   if wait_until 20 1 runner_gone "$name"; then
     pass "runner $name is gone from GitHub after systemctl stop"
   else

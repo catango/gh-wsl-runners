@@ -39,6 +39,9 @@ RestartSec=10
 # systemd stops the docker CLI with SIGTERM, which it forwards to the container and its runner.
 # After this timeout the CLI is killed; ExecStopPost then removes whatever container is left.
 TimeoutStopSec=120
+# The docker CLI exits 143 (128 + SIGTERM) when a stop reaches the container: that is a normal stop,
+# not a failure. Without this a deliberate `systemctl stop` leaves the unit "failed".
+SuccessExitStatus=143
 # Only what cannot affect docker run: a private /tmp for the helper scripts' temp files and no
 # privilege gain. (The slot must stay root: it talks to the Docker socket.)
 PrivateTmp=yes
