@@ -4,13 +4,16 @@
 #
 # Prints PASS/FAIL per check with the evidence, then a diagnostics section, and saves the whole
 # report to a file so it can be pasted back. Read-only: it changes nothing, except that the DNS
-# check runs (and removes) a throwaway busybox container, which pulls busybox on first use.
+# check runs (and removes) a throwaway container, which pulls the pinned test image on first use.
 # The report holds no tokens or keys. It does show network addresses and package versions.
 set -euo pipefail
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 REPORT=${REPORT:-/tmp/gh-runners-phase1-$(date +%Y%m%d-%H%M%S).txt}
 NS=runners
+# Throwaway image for the container DNS check, pinned by tag and digest. It needs nslookup:
+# busybox:latest no longer ships that applet, which made the check fail without any DNS problem.
+DNS_TEST_IMAGE='alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf'
 
 PASS=0
 FAIL=0
@@ -123,10 +126,12 @@ check_connectivity() {
   if ((RC == 0)); then pass 'namespace resolves github.com'; else fail 'namespace cannot resolve github.com'; fi
   show "$OUT"
 
-  run timeout 180 docker run --rm busybox nslookup github.com
+  run timeout 180 docker run --rm "$DNS_TEST_IMAGE" nslookup github.com
   show "$OUT"
   if ((RC == 0)) && [[ $OUT == *'Name:'* ]]; then
     pass 'container resolves github.com'
+  elif [[ $OUT == *'executable file not found'* ]]; then
+    fail 'container DNS not tested: the test image lacks nslookup (a problem with this check, not with DNS)'
   else
     fail 'container cannot resolve github.com (if the namespace can, add "dns" to host/docker/daemon.json)'
   fi
@@ -156,6 +161,8 @@ diagnostics() {
   local cmd
   printf '%s\n' "kernel: $(uname -r)"
   printf '%s\n' "systemd: $(systemctl is-system-running || true)"
+  printf '\n-- failed units (explains a "degraded" systemd state)\n'
+  { systemctl --failed --no-legend --no-pager || true; } 2>&1 | indent
   printf '%s\n' "os: $(. /etc/os-release && printf '%s' "${PRETTY_NAME:-unknown}")"
   printf '\n-- docker\n'
   docker version --format 'client {{.Client.Version}}, server {{.Server.Version}}' 2>&1 | indent || true
@@ -168,9 +175,12 @@ diagnostics() {
   { grep -E '^nameserver' /etc/resolv.conf || echo '(none)'; } | indent
   printf '\n-- shared namespace FORWARD and nat POSTROUTING rules\n'
   { iptables -S FORWARD || true; iptables -t nat -S POSTROUTING || true; } 2>&1 | indent
+  # The machine name is replaced so the report can be pasted without identifying the device.
+  local host
+  host=$(hostname)
   for cmd in runners-netns docker; do
     printf '\n-- journal: %s (last 15 lines)\n' "$cmd"
-    { journalctl -u "$cmd" -n 15 --no-pager -o short 2>&1 || true; } | indent
+    { journalctl -u "$cmd" -n 15 --no-pager -o short 2>&1 || true; } | sed "s|$host|<host>|g" | indent
   done
 }
 
