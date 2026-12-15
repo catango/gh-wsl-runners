@@ -1,0 +1,5 @@
+# Custom label used only by the smoke-test template in examples/ (a workflow for a PRIVATE repo).
+# Workflows in this repository must never use it; scripts/lint.sh enforces that.
+self-hosted-runner:
+  labels:
+    - wsl-ubuntu-26.04

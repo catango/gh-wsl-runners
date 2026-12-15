@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Lint entry point, used locally and by .github/workflows/lint.yml.
+# Usage: scripts/lint.sh [all|shell|json|units|actions]   (default: all)
+# Tools: shellcheck, jq, systemd-analyze, actionlint (install locally with `mise install`).
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+STAGE=''
+cleanup() {
+  [[ -z $STAGE ]] || rm -rf "$STAGE"
+}
+trap cleanup EXIT
+
+# Tracked and new (untracked, not ignored) files matching the given pathspecs.
+list_files() {
+  git ls-files -z --cached --others --exclude-standard -- "$@"
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    printf 'error: %s not found\n' "$1" >&2
+    exit 2
+  }
+}
+
+lint_shell() {
+  need shellcheck
+  local files=()
+  mapfile -d '' files < <(list_files '*.sh')
+  echo "shellcheck: ${#files[@]} files"
+  shellcheck -x "${files[@]}"
+}
+
+lint_json() {
+  need jq
+  local files=() f
+  mapfile -d '' files < <(list_files '*.json')
+  echo "jq: ${#files[@]} files"
+  for f in "${files[@]}"; do
+    jq empty "$f"
+  done
+}
+
+# Units are verified in a staged root that mirrors the installed layout, so ExecStart= paths
+# resolve. docker.service is a stub; it only exists so the drop-in has something to attach to.
+# The slot template (slots/systemd) joins this list in Phase 3 once its scripts exist.
+lint_units() {
+  need systemd-analyze
+  STAGE=$(mktemp -d)
+  install -D -m 755 host/runners-netns.sh "$STAGE/usr/local/sbin/runners-netns.sh"
+  install -D -m 644 host/systemd/runners-netns.service "$STAGE/etc/systemd/system/runners-netns.service"
+  install -D -m 644 host/systemd/docker.service.d/netns.conf \
+    "$STAGE/etc/systemd/system/docker.service.d/netns.conf"
+  install -D -m 755 /dev/null "$STAGE/usr/bin/dockerd"
+  # Empty stand-ins for the targets that default dependencies and [Install] sections name.
+  local target
+  for target in sysinit basic shutdown multi-user network network-online; do
+    # Not empty: systemd treats a zero-size unit file as masked.
+    mkdir -p "$STAGE/etc/systemd/system"
+    printf '[Unit]\nDescription=stub %s\n' "$target" >"$STAGE/etc/systemd/system/$target.target"
+  done
+  printf '[Service]\nExecStart=/usr/bin/dockerd\n' >"$STAGE/etc/systemd/system/docker.service"
+  echo 'systemd-analyze verify: runners-netns.service, docker.service (+ drop-in)'
+  systemd-analyze verify --root="$STAGE" \
+    /etc/systemd/system/runners-netns.service \
+    /etc/systemd/system/docker.service
+}
+
+lint_actions() {
+  need actionlint
+  local files=()
+  mapfile -d '' files < <(list_files '.github/workflows/*.yml' 'examples/*/.github/workflows/*.yml')
+  echo "actionlint: ${#files[@]} files"
+  actionlint "${files[@]}"
+}
+
+# This repository is public: its own workflows must never target self-hosted runners.
+lint_policy() {
+  local files=()
+  mapfile -d '' files < <(list_files '.github/workflows/*.yml' '.github/workflows/*.yaml')
+  echo "policy: no self-hosted runners in ${#files[@]} workflow(s)"
+  if ((${#files[@]} > 0)) && grep -nEi 'self-hosted|wsl-ubuntu' -- "${files[@]}"; then
+    echo 'error: workflows in this public repo must use GitHub-hosted runners only' >&2
+    return 1
+  fi
+}
+
+case "${1:-all}" in
+  shell) lint_shell ;;
+  json) lint_json ;;
+  units) lint_units ;;
+  actions)
+    lint_actions
+    lint_policy
+    ;;
+  all)
+    lint_shell
+    lint_json
+    lint_units
+    lint_actions
+    lint_policy
+    ;;
+  *)
+    echo "usage: $0 [all|shell|json|units|actions]" >&2
+    exit 2
+    ;;
+esac

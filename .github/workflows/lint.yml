@@ -1,0 +1,40 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned lint tools
+        run: |
+          scripts/install-lint-tools.sh "$RUNNER_TEMP/lint-bin"
+          echo "$RUNNER_TEMP/lint-bin" >> "$GITHUB_PATH"
+
+      - name: Shell scripts (shellcheck)
+        run: scripts/lint.sh shell
+
+      - name: JSON files
+        run: scripts/lint.sh json
+
+      - name: systemd units
+        run: scripts/lint.sh units
+
+      - name: Workflows (actionlint)
+        run: scripts/lint.sh actions

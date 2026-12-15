@@ -1,4 +1,7 @@
 # Tool versions for this project. Install with: mise install
+# Lint tools; keep in step with scripts/install-lint-tools.sh (used by CI).
 [tools]
-# node = "lts"
-# python = "3.13"
+shellcheck = "0.10.0"
+actionlint = "1.7.12"
+jq = "1.7.1"
+# hadolint joins in Phase 2 with the Dockerfile.
