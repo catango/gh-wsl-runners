@@ -133,7 +133,7 @@ repo, the netns script, units, drop-in and `daemon.json`; enables `runners-netns
 Add `lint.yml` (hosted runners, `pull_request` + `push`, read-only).
 Acceptance:
 - `sudo ip netns exec runners curl -sI https://api.github.com | head -1` returns HTTP 200.
-- `docker run --rm busybox nslookup github.com` resolves. If not, add `"dns"` to `daemon.json`.
+- A container resolves github.com: `docker run --rm alpine nslookup github.com` (`busybox:latest` no longer ships `nslookup`; `scripts/check-phase1.sh` uses a pinned alpine). If not, add `"dns"` to `daemon.json`.
 - `sudo ip netns exec runners ip addr show docker0` shows 172.31.0.1.
 - `sudo iptables -S | grep 172.31` in the shared namespace prints nothing.
 - Restarting Docker in another distro does not break containers here, and vice versa.
