@@ -106,7 +106,7 @@ Slot count and limits come from config, not code.
 | `host/systemd/docker.service.d/netns.conf` | drafted, reviewed | Moves `dockerd` into the namespace |
 | `host/docker/daemon.json` | drafted, reviewed | Runner daemon config (bip, pools, logs) |
 | `image/docker-daemon.json` | drafted, reviewed | Inner DinD daemon config (mirror) |
-| `slots/systemd/gh-runner@.service` | draft | Slot template unit with per-slot override file |
+| `slots/systemd/gh-runner@.service` | drafted, passes `systemd-analyze verify`; not yet run on the host | Slot template unit with per-slot override file |
 | `config/runners.env.example` | drafted | Shared settings; real file at `/etc/gh-runners/runners.env` |
 | `config/slot.env.example` | drafted | Per-slot override; real files at `/etc/gh-runners/slot-N.env` |
 | `examples/runner-smoke/` | drafted | Template for the **private** smoke-test repo |
@@ -121,10 +121,11 @@ Slot count and limits come from config, not code.
 | `image/Dockerfile`, `image/entrypoint.sh` | done: published, attested, tested on the real host and end to end with a JIT config (2026-12-15) | Ubuntu 26.04 runner image with DinD |
 | `host/systemd/runners-mirror.service` | **to implement** | Pull-through cache container |
 | `host/systemd/runners-prune.{service,timer}` | **to implement** | Outer daemon image/volume pruning |
-| `install.sh` | Phase 1 drafted (netns, Docker); later phases extend | Idempotent deploy into `gh-runners` |
+| `install.sh` | Phases 1 and 3 (netns, Docker, slot scripts and unit, enables slots 1..`SLOT_COUNT`); later phases extend | Idempotent deploy into `gh-runners` |
 | `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint included) |
 | `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
 | `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows | Creates the `gh-runners` distro with `wsl.exe` (cmd wrapper) and provisions it (wsl.conf, admin user, git, clone) |
+| `scripts/check-phase3.sh`, `docs/slots.md` | drafted | Host-side slot state report (installed files, config shape, units, containers, registered runners) and the setup, acceptance and operations steps |
 | `scripts/check-phase1.sh` | drafted | Host-side Phase 1 acceptance checks and diagnostics report (run as root in `gh-runners`) |
 | `.github/workflows/image-check.yml` | drafted | Build-only PR check of the image plus a privileged dind smoke test (read-only, no push) |
 | `.github/workflows/runner-image-build.yml` | done, ran from main | Weekly + on-change image build, push, smoke test of the pushed digest, provenance attestation, digest in the job summary |
@@ -188,7 +189,8 @@ Notes from Phase 2:
   `mise exec gh@<version> -- gh ...`).
 - Same-day rebuilds move the `YYYY.MM.DD` tag; the digest is the identity. The host pins tag and digest.
 
-**Phase 3 – Slots.** Implement the `slots/lib/*.sh` scripts and finish the unit.
+**Phase 3 – Slots.** Scripts, unit and `install.sh` are written (PRs: scripts, then unit and install); the
+acceptance runs on the real host with the GitHub App, see `docs/slots.md`.
 Requirements:
 - Slot repo = `GITHUB_REPO` after loading `runners.env` then `slot-N.env`.
 - Before every registration, `repo-guard.sh` calls `GET /repos/{owner}/{repo}` and exits with code
@@ -202,6 +204,23 @@ Requirements:
 Acceptance: one slot completes a job end to end; then all slots; `systemctl stop gh-runner@1`
 removes its registration; pointing a slot at a public repo (e.g. this one) stops the slot with the
 guard message and registers nothing.
+
+Design notes (Phase 3):
+- Exit codes of the slot scripts: 0 ok; 1 transient (network, 5xx, rate limit), after sleeping
+  `FAILURE_BACKOFF_SEC` or Retry-After (max 5 min); 78 configuration or policy (not private, App cannot
+  reach the repo, bad credentials, unpinned image), which stops the slot.
+- Tokens and JIT configs stay in shell variables and 0600 files under `/run/gh-runners`. `curl` gets the
+  Authorization header on stdin, never on argv. While a slot waits for a job, the JIT config is part of
+  the container configuration (`--env-file`), so `docker inspect` of a slot container shows it to
+  root and the docker group: never paste that output.
+- `slot-cleanup.sh` runs after every exit (ExecStopPost), not only on stop; the 404 on the delete is
+  normal for an ephemeral runner that already removed itself.
+- Start limit: `RestartSec=10`, 30 starts per 600 s. Each job is a restart, so the burst has to stay
+  above what the shortest jobs produce (about 24 cycles per 10 minutes at the fastest).
+- Slot count comes from `SLOT_COUNT` in `runners.env`; `install.sh` enables `1..N`, starts slots
+  that are not running (never restarts one: that would kill its job) and disables slots above N.
+- The `private` check in `repo-guard.sh` is covered by `scripts/test-slots.sh`; on the host the App is not
+  installed on the public repo, so a slot pointed at it is refused one step earlier, at the token request.
 
 **Phase 4 – Mirror and housekeeping.** Official `registry` image, pinned, with
 `REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io`, data on a named volume, published on
@@ -285,6 +304,7 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
 - Create the runner distro (human, Windows `cmd.exe`): `gh-runners.cmd setup <repo-url>`. `*.cmd` files must stay CRLF (`.gitattributes`); `host/bootstrap-distro.sh` is the Linux side.
 - Deploy (human, inside `gh-runners`): `git pull && sudo ./install.sh`. Docker Engine is pinned in
   `install.sh` and held with `apt-mark hold`; change the pins there to upgrade.
+- Phase 3 (human, inside `gh-runners`): fill `/etc/gh-runners/runners.env`, `git pull && sudo ./install.sh`, then `sudo scripts/check-phase3.sh`; scenarios in `docs/slots.md`.
 - Phase 1 acceptance (human, inside `gh-runners`, after `install.sh`): `sudo scripts/check-phase1.sh`.
   Read-only; prints PASS/FAIL with evidence plus diagnostics, saves the report under `/tmp` and
   prints its path. Paste the output back. The other-distro isolation check stays manual.
