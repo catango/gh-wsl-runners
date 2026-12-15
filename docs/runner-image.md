@@ -81,3 +81,43 @@ wsl-ubuntu-26.04]` (the template in `examples/runner-smoke/` does this). Expecte
 the repository's runner list.
 
 Do not paste the env file, the container's environment (`docker inspect`) or the JIT config anywhere.
+
+## 4. Publishing and verifying (human steps)
+
+`runner-image-build.yml` publishes `ghcr.io/<owner>/runner-ubuntu-26.04` on pushes to `main` that
+touch `image/**`, weekly (Monday 04:17 UTC) and on demand. It pushes, smoke-tests the pushed digest,
+attests build provenance and prints the digest and a ready-made `RUNNER_IMAGE=` line in the job
+summary. Same-day rebuilds move the `YYYY.MM.DD` tag; the digest is the identity. GitHub disables
+scheduled workflows in a public repository after 60 days without repository activity; re-enable the
+workflow if that happens.
+
+First publish (the workflow file alone does not touch `image/**`, so start it by hand):
+
+```bash
+gh workflow run runner-image-build.yml --repo <owner>/gh-wsl-runners
+gh run list --workflow runner-image-build.yml --repo <owner>/gh-wsl-runners --limit 1
+```
+
+Then, once:
+
+1. **Make the package public.** There is no API for this: GitHub → your profile → Packages →
+   `runner-ubuntu-26.04` → Package settings → Danger Zone → Change visibility → Public. Also check
+   that only this repository has write access (see `docs/repository-settings.md`).
+2. **Pull without credentials** (inside `gh-runners`; a login must not be what makes it work):
+
+   ```bash
+   sudo docker logout ghcr.io
+   sudo docker pull ghcr.io/<owner>/runner-ubuntu-26.04@sha256:<digest>
+   ```
+
+3. **Verify the attestation** (anywhere `gh` is logged in):
+
+   ```bash
+   gh attestation verify oci://ghcr.io/<owner>/runner-ubuntu-26.04@sha256:<digest> --owner <owner>
+   ```
+
+4. **Pin it on the host** by putting the `RUNNER_IMAGE=` line from the job summary into
+   `/etc/gh-runners/runners.env`. Nothing on the host changes until you do this.
+
+To test the published image with a JIT config, use `scripts/test-image-jit.sh` (step 3 above) with
+`ghcr.io/<owner>/runner-ubuntu-26.04@sha256:<digest>` as the image.

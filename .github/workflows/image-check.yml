@@ -39,36 +39,5 @@ jobs:
           sbom: false
           tags: runner-image:ci
 
-      - name: Installed tools and versions
-        run: |
-          docker run --rm --entrypoint bash runner-image:ci -c '
-            set -euo pipefail
-            /home/runner/actions-runner/bin/Runner.Listener --version
-            docker --version
-            docker buildx version
-            docker compose version
-            gh --version | head -1
-            git --version
-            git lfs version
-            python3 --version
-            id runner
-            sudo -u runner sudo -n true
-          '
-
-      - name: Inner dockerd starts (privileged, volume on /var/lib/docker)
-        run: |
-          set -o pipefail
-          docker run --rm --privileged -v /var/lib/docker runner-image:ci \
-            bash -c 'docker info --format "server={{.ServerVersion}} driver={{.Driver}} cgroup={{.CgroupDriver}}/{{.CgroupVersion}}" && docker network create smoke && docker network rm smoke' 2>&1 | tee dind.log
-          # cpu, memory and pids must be delegated to the inner dockerd, or --cpus/--memory break.
-          if grep -E 'could not delegate cgroup controller (cpu|memory|pids)\b' dind.log; then
-            echo 'cgroup delegation failed' >&2
-            exit 1
-          fi
-
-      - name: Entrypoint refuses to run without a JIT config
-        run: |
-          if docker run --rm --privileged -v /var/lib/docker runner-image:ci; then
-            echo 'expected the entrypoint to fail without JITCONFIG' >&2
-            exit 1
-          fi
+      - name: Smoke test (tools, inner dockerd, cgroup delegation, entrypoint)
+        run: scripts/smoke-image.sh runner-image:ci
