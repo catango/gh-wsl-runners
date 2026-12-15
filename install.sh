@@ -76,6 +76,24 @@ pkg_version() {
   dpkg-query -W -f='${Version}' "$1" 2>/dev/null || true
 }
 
+# apt_retry CMD...: runs an apt-get command, and again after a pause when it fails. Ubuntu mirrors
+# sometimes serve an index that is being replaced ("File has unexpected size ... Mirror sync in
+# progress?"); a few minutes later the same command works. apt is idempotent, so a repeat is safe.
+# Tunables (environment, mainly for tests): APT_ATTEMPTS (default 4), APT_RETRY_SLEEP (default 30 s,
+# multiplied by the attempt number).
+apt_retry() {
+  local attempts=${APT_ATTEMPTS:-4} pause=${APT_RETRY_SLEEP:-30} n=1
+  until "$@"; do
+    if ((n >= attempts)); then
+      printf 'error: %s failed %d times\n' "$*" "$n" >&2
+      return 1
+    fi
+    log "apt-get failed (attempt $n of $attempts); retrying in $((pause * n)) s"
+    sleep "$((pause * n))"
+    n=$((n + 1))
+  done
+}
+
 pkg_installed() {
   [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true) == installed ]]
 }
@@ -87,8 +105,8 @@ install_base_packages() {
   done
   if ((${#missing[@]} > 0)); then
     log "installing base packages: ${missing[*]}"
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+    apt_retry apt-get update -qq
+    apt_retry env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
   fi
 }
 
@@ -161,10 +179,10 @@ install_docker() {
   fi
   setup_docker_repo
   log "installing Docker Engine ${DOCKER_CE_VERSION}, containerd ${CONTAINERD_VERSION}"
-  apt-get update -qq
+  apt_retry apt-get update -qq
   apt-mark unhold "${DOCKER_PACKAGES[@]}" >/dev/null 2>&1 || true
   # The package starts dockerd right away, inside the namespace thanks to the drop-in.
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --allow-downgrades \
+  apt_retry env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --allow-downgrades \
     "docker-ce=${DOCKER_CE_VERSION}" \
     "docker-ce-cli=${DOCKER_CE_VERSION}" \
     "containerd.io=${CONTAINERD_VERSION}"

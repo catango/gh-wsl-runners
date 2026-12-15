@@ -315,6 +315,40 @@ dep CHECK1_RC=1
 check 'a failing check exits 3 (installed, but not healthy)' rc_is 3
 check 'and the message says so' out_has 'reported failures'
 
+# --- install.sh apt_retry ------------------------------------------------------------------------
+echo 'install.sh (apt_retry, with a stub apt-get that fails a set number of times)'
+cat >"$STUBS/apt-get" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$STUB_LOG/apt.calls"
+n=$(wc -l <"$STUB_LOG/apt.calls")
+if ((n <= ${APT_FAILS:-0})); then
+  echo 'E: Failed to fetch ... File has unexpected size (2 != 1). Mirror sync in progress?' >&2
+  exit 100
+fi
+STUB
+chmod +x "$STUBS/apt-get"
+ar() { ( . "$ROOT/install.sh"; APT_RETRY_SLEEP=0 apt_retry "$@" ); }
+reset
+run ar apt-get update -qq
+check 'a working command runs once and succeeds' bash -c "[[ $rc == 0 && \$(wc -l <'$LOG/apt.calls') == 1 ]]"
+reset; export APT_FAILS=2
+run ar apt-get update -qq
+check 'two failures, then success: exit 0' bash -c "[[ $rc == 0 ]]"
+check 'and it was tried three times' bash -c "[[ \$(wc -l <'$LOG/apt.calls') == 3 ]]"
+check 'each retry is announced' out_has 'attempt 2 of 4'
+reset; export APT_FAILS=99
+run ar apt-get update -qq
+check 'a command that always fails stops after 4 attempts with exit 1' bash -c "[[ $rc == 1 && \$(wc -l <'$LOG/apt.calls') == 4 ]]"
+check 'and the error says how often it failed' out_has 'failed 4 times'
+reset; export APT_FAILS=99
+run bash -c "( . '$ROOT/install.sh'; APT_ATTEMPTS=2 APT_RETRY_SLEEP=0 apt_retry apt-get update )"
+check 'APT_ATTEMPTS sets the number of attempts' bash -c "[[ \$(wc -l <'$LOG/apt.calls') == 2 ]]"
+reset; export APT_FAILS=1
+run ar env DEBIAN_FRONTEND=noninteractive apt-get install -y jq
+check 'a prefix such as env is retried as a whole' bash -c "[[ $rc == 0 && \$(wc -l <'$LOG/apt.calls') == 2 ]]"
+unset APT_FAILS
+check 'install.sh runs every apt-get through apt_retry' bash -c "! grep -nE '^[[:space:]]*(DEBIAN_FRONTEND=[^ ]+ )?apt-get ' '$ROOT/install.sh'"
+
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
