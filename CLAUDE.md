@@ -146,6 +146,14 @@ Acceptance:
 - Restarting Docker in another distro does not break containers here, and vice versa.
 - `lint.yml` passes on GitHub.
 
+**Status: complete.** Verified on the real host: 22/22 automated checks of `scripts/check-phase1.sh`,
+plus the manual isolation check (restarting Docker in another distro and here, neither side's
+containers break).
+
+Known harmless log noise: `dockerd` logs warnings about `/sys/class/net/docker0/...` (for example
+`Failed to read stp_state`, `waiting for 20ms`). `dockerd` runs in its own network namespace and
+Docker's own code retries and handles it. Do not chase these, and do not treat them as a failure.
+
 **Phase 2 – Runner image and publishing.** `FROM ubuntu:26.04`. Pinned Actions runner release with
 SHA-256 check; Docker Engine, containerd, buildx and compose for the inner daemon; user `runner`
 with passwordless sudo (matches hosted runners); baseline tools: build-essential, git, git-lfs,
