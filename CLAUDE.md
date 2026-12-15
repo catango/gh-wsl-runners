@@ -106,16 +106,16 @@ Slot count and limits come from config, not code.
 | `host/systemd/docker.service.d/netns.conf` | drafted, reviewed | Moves `dockerd` into the namespace |
 | `host/docker/daemon.json` | drafted, reviewed | Runner daemon config (bip, pools, logs) |
 | `image/docker-daemon.json` | drafted, reviewed | Inner DinD daemon config (mirror) |
-| `slots/systemd/gh-runner@.service` | drafted, passes `systemd-analyze verify`; not yet run on the host | Slot template unit with per-slot override file |
+| `slots/systemd/gh-runner@.service` | done: passes `systemd-analyze verify`, ran 3 slots on the host (2026-12-15) | Slot template unit with per-slot override file |
 | `config/runners.env.example` | drafted | Shared settings; real file at `/etc/gh-runners/runners.env` |
 | `config/slot.env.example` | drafted | Per-slot override; real files at `/etc/gh-runners/slot-N.env` |
 | `examples/runner-smoke/` | drafted | Template for the **private** smoke-test repo |
 | `docs/*.md` | drafted | Windows-side setup, GitHub App setup, repo settings |
-| `slots/lib/app-token.sh` | drafted, unit-tested with stubs, not yet run on the host | GitHub App JWT → installation token |
-| `slots/lib/repo-guard.sh` | drafted, unit-tested with stubs, not yet run on the host | Fail unless the slot's repo is private and the App can access it |
-| `slots/lib/jitconfig.sh` | drafted, unit-tested with stubs, not yet run on the host | Token → repo-level JIT config |
-| `slots/lib/slot-run.sh` | drafted, unit-tested with stubs, not yet run on the host | Guard, get JIT, `exec docker run` |
-| `slots/lib/slot-cleanup.sh` | drafted, unit-tested with stubs, not yet run on the host | Delete the slot's runner registration on stop |
+| `slots/lib/app-token.sh` | done: unit-tested with stubs, ran on the host (2026-12-15) | GitHub App JWT → installation token |
+| `slots/lib/repo-guard.sh` | done: unit-tested with stubs; ran on the host, but its `private` check only in the unit tests (see Phase 3 status) | Fail unless the slot's repo is private and the App can access it |
+| `slots/lib/jitconfig.sh` | done: unit-tested with stubs, ran on the host (2026-12-15) | Token → repo-level JIT config |
+| `slots/lib/slot-run.sh` | done: unit-tested with stubs, ran on the host (2026-12-15) | Guard, get JIT, `exec docker run` |
+| `slots/lib/slot-cleanup.sh` | done: unit-tested with stubs, ran on the host (2026-12-15) | Delete the slot's runner registration on stop |
 | `slots/lib/common.sh` | drafted, unit-tested | Shared helpers: API calls (Authorization on stdin, no redirects), exit-code classes (0 / 1 transient / 78 config), backoff |
 | `scripts/test-slots.sh` | drafted | Tests of `slots/lib/*.sh` with stub `curl` and `docker` (part of `scripts/lint.sh`, runs in CI) |
 | `image/Dockerfile`, `image/entrypoint.sh` | done: published, attested, tested on the real host and end to end with a JIT config (2026-12-15) | Ubuntu 26.04 runner image with DinD |
@@ -125,7 +125,7 @@ Slot count and limits come from config, not code.
 | `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint included) |
 | `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
 | `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows | Creates the `gh-runners` distro with `wsl.exe` (cmd wrapper) and provisions it (wsl.conf, admin user, git, clone) |
-| `scripts/accept-phase3.sh` | drafted, jq filters tested on sample data, not yet run on the host | Automates acceptance scenarios 4b-4d on the host and writes a masked report (see `docs/slots.md`) |
+| `scripts/accept-phase3.sh` | done: ran 4b-4d on the host (2026-12-15) | Automates acceptance scenarios 4b-4d on the host and writes a masked report (see `docs/slots.md`) |
 | `scripts/check-phase3.sh`, `docs/slots.md` | drafted | Host-side slot state report (installed files, config shape, units, containers, registered runners) and the setup, acceptance and operations steps |
 | `scripts/check-phase1.sh` | drafted | Host-side Phase 1 acceptance checks and diagnostics report (run as root in `gh-runners`) |
 | `.github/workflows/image-check.yml` | drafted | Build-only PR check of the image plus a privileged dind smoke test (read-only, no push) |
@@ -205,6 +205,26 @@ Requirements:
 Acceptance: one slot completes a job end to end; then all slots; `systemctl stop gh-runner@1`
 removes its registration; pointing a slot at a public repo (e.g. this one) stops the slot with the
 guard message and registers nothing.
+
+**Status: complete** (2026-12-15). Verified on the real host with the GitHub App:
+- One slot, end to end (4a): six probe jobs on six distinct runner names, about 27 s per job cycle, each
+  runner removed itself after its job.
+- All slots (4b, `scripts/accept-phase3.sh`, run twice): three jobs started in the same second on three
+  slots, three more followed as slots re-registered; 6 of 6 jobs succeeded on 6 distinct runner names and
+  6 distinct container host names, `docker run` worked in every job. `scripts/check-phase3.sh` passed
+  with all slots waiting (49 checks).
+- `systemctl stop gh-runner@1` removes the registration and the container (4c, by hand and by the script);
+  the slot comes back with a new runner.
+- A slot pointed at this public repo ends `failed` with exit code 78, is not restarted, and registers
+  nothing (4d). The refusal came at the installation token request (`HTTP 422`, the App is not installed on
+  this repo), not at the `private` check: that check is verified only by `scripts/test-slots.sh`.
+
+Notes from Phase 3:
+- GitHub does not let you download an App private key again. A bad key file means generating a new key in
+  the App settings. `app-token.sh` refuses a key file that group or others can read (exit 78).
+- A deliberate `systemctl stop gh-runner@N` leaves the unit `failed` (`docker run` exits 143 on SIGTERM and
+  the unit does not list that as success). Cleanup still runs and the slot starts again normally; it only
+  looks alarming in `systemctl status` and in `scripts/check-phase3.sh`.
 
 Design notes (Phase 3):
 - Exit codes of the slot scripts: 0 ok; 1 transient (network, 5xx, rate limit), after sleeping
