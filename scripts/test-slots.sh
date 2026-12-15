@@ -338,6 +338,10 @@ check 'an image without a digest blocks the start' untouched
 reset; conf "GITHUB_APP_KEY_FILE=$T/missing.pem"
 run cfg
 check 'a missing App key file blocks the start' untouched
+reset; conf; cp "$T/app.pem" "$T/loose.pem"; chmod 644 "$T/loose.pem"; sed -i "s|^GITHUB_APP_KEY_FILE=.*|GITHUB_APP_KEY_FILE=$T/loose.pem|" "$T/runners.env"
+run cfg
+check 'an App key file readable by others blocks the start' untouched
+check 'and the message says to chmod it' has <(printf '%s' "$out") 'chmod 600'
 reset; conf SLOT_COUNT=abc
 run cfg
 check 'a non-numeric SLOT_COUNT is an error' rc_is 1

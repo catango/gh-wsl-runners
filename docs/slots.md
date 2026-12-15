@@ -46,7 +46,8 @@ sudo scripts/check-phase3.sh
 
 It reports PASS/FAIL for the installed files, the configuration (names only), the slot units, the
 containers (`--cpus`, `--memory`, privileged, volume on `/var/lib/docker`, pinned image) and the
-runners registered on GitHub, and saves the report under `/tmp`.
+runners registered on GitHub, and saves the report under `/tmp`. It waits up to about 48 s for the
+container of each active slot, so it can be run right after `install.sh`.
 
 ## 4. Acceptance
 

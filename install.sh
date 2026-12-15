@@ -237,6 +237,9 @@ configure_slots() {
   value=$(env_value GITHUB_APP_KEY_FILE)
   if [[ -n $value && ! -f $value ]]; then
     missing+=("GITHUB_APP_KEY_FILE ($value does not exist)")
+  elif [[ -n $value && ! $(stat -c %a "$value") =~ ^[0-7]00$ ]]; then
+    # Same rule as app-token.sh, which refuses such a key at runtime (exit 78).
+    missing+=("GITHUB_APP_KEY_FILE ($value must not be accessible to group or others: chmod 600)")
   fi
   if ((${#missing[@]} > 0)); then
     log "slots not started; fix $RUNNERS_ENV first: ${missing[*]}"
