@@ -16,7 +16,8 @@ Human steps, run inside the `gh-runners` distro unless stated. Paste the output 
   start if the distro was off). It removes stopped containers older than 24 h, every image except the
   pinned `RUNNER_IMAGE` and `MIRROR_IMAGE`, and unused anonymous volumes. It never touches the mirror's
   named volume, and it never removes an image a running container uses. Local images you built by hand
-  on the host (for example `runner-test:local`) are removed too: that is the point.
+  on the host (for example `runner-test:local`) are removed too: that is the point. The throwaway
+  images of `check-phase1.sh` and `check-phase4.sh` (alpine) are pulled again the next time they run.
 
 ## 2. Configure
 
@@ -27,8 +28,9 @@ MIRROR_IMAGE=docker.io/library/registry:3.1.3@sha256:29172d09b5bc18e830ee72cb587
 ```
 
 Always pin tag **and** digest; the unit refuses anything else (exit 78, no restart). Registry 3.1.3
-(released 2026-12-03) is 14 days old on 2026-12-17; deploy it from then on. `MIRROR_ADDR` is already in
-the file (`172.31.0.1:5000`) and must stay in step with `image/docker-daemon.json`.
+(released 2026-12-03, image pushed 2026-12-04) is 14 days old on 2026-12-18; deploy it from then on.
+`MIRROR_ADDR` is already in the file (`172.31.0.1:5000`) and must stay in step with
+`image/docker-daemon.json`.
 
 ## 3. Deploy and check
 

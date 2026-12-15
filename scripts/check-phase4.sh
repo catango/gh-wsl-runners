@@ -54,6 +54,7 @@ load_env() {
 setting() { (load_env "$RUNNERS_ENV" && printenv "$1" 2>/dev/null) || true; }
 
 MIRROR_IMAGE=''
+CONFIGURED=0
 MIRROR_ADDR=''
 RUNNER_IMAGE=''
 
@@ -87,9 +88,10 @@ check_config() {
   RUNNER_IMAGE=$(setting RUNNER_IMAGE)
   if [[ $MIRROR_IMAGE =~ @sha256:[0-9a-f]{64}$ ]]; then
     pass 'MIRROR_IMAGE is set and pinned by digest'
+    CONFIGURED=1
     printf '       %s\n' "$MIRROR_IMAGE"
   else
-    fail 'MIRROR_IMAGE is not set or not pinned by digest (see config/runners.env.example)'
+    fail 'MIRROR_IMAGE is not set or not pinned by digest (see config/runners.env.example): the mirror is off, so its own checks are skipped below'
   fi
   printf '       MIRROR_ADDR=%s\n' "$MIRROR_ADDR"
   if [[ $MIRROR_ADDR == 172.31.0.1:5000 ]]; then
@@ -102,8 +104,10 @@ check_config() {
 
 check_units() {
   section 'Units'
-  local unit state
-  for unit in runners-mirror.service runners-prune.timer; do
+  local unit state units=(runners-prune.timer)
+  # The mirror unit is only expected once MIRROR_IMAGE is set and pinned (install.sh enables it then).
+  ((CONFIGURED == 0)) || units=(runners-mirror.service runners-prune.timer)
+  for unit in "${units[@]}"; do
     if systemctl is-enabled --quiet "$unit" 2>/dev/null; then pass "$unit is enabled"; else fail "$unit is not enabled"; fi
     state=$(systemctl is-active "$unit" || true)
     case $state in
@@ -111,7 +115,12 @@ check_units() {
       *) fail "$unit is $state" ;;
     esac
   done
-  systemctl show runners-mirror.service -p ActiveState,SubState,Result,ExecMainStatus,NRestarts | indent
+  if ((CONFIGURED == 1)); then
+    printf '       runners-mirror.service:\n'
+    systemctl show runners-mirror.service -p ActiveState,SubState,Result,ExecMainStatus,NRestarts | sed 's/^/         /'
+  else
+    printf '       runners-mirror.service is not checked: MIRROR_IMAGE is not set and pinned\n'
+  fi
   printf '       next prune: %s\n' "$(systemctl show runners-prune.timer -p NextElapseUSecRealtime --value)"
 }
 
@@ -224,8 +233,13 @@ main() {
   check_installed
   check_config
   check_units
-  check_container
-  check_reachability
+  if ((CONFIGURED == 1)); then
+    check_container
+    check_reachability
+  else
+    section 'Mirror container, reachability and pull-through'
+    printf '       skipped: set MIRROR_IMAGE in %s (see docs/mirror.md), run sudo ./install.sh, then run this again\n' "$RUNNERS_ENV"
+  fi
   check_prune
   diagnostics
   section 'Summary'
