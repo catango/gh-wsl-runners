@@ -137,17 +137,42 @@ check_config() {
 
 check_slots() {
   section 'Slot units'
-  local n unit state
+  local n unit state status
   for ((n = 1; n <= SLOT_COUNT; n++)); do
     unit=gh-runner@$n.service
     state=$(systemctl is-active "$unit" || true)
     if systemctl is-enabled --quiet "$unit" 2>/dev/null; then pass "$unit is enabled"; else fail "$unit is not enabled"; fi
+    status=$(systemctl show "$unit" -p ExecMainStatus --value)
     case $state in
       active | activating) pass "$unit is $state" ;;
-      *) fail "$unit is $state (exit code $(systemctl show "$unit" -p ExecMainStatus --value); 78 means the guard or a config check refused it)" ;;
+      failed)
+        if [[ $status == 78 ]]; then
+          fail "$unit is failed: refused with exit code 78 (the guard or a config check; the journal below says which)"
+        else
+          fail "$unit is failed (exit code $status; the journal below says why)"
+        fi
+        ;;
+      *) fail "$unit is $state (never started, or stopped; install.sh only starts slots once runners.env is complete)" ;;
     esac
     systemctl show "$unit" -p ActiveState,SubState,Result,ExecMainStatus,NRestarts | indent
   done
+}
+
+# wait_for_container NAME UNIT: a slot that is active has a container once its start-up is done
+# (token, guard, JIT config, the dockerd inside the container: several seconds), and again a few
+# seconds after every job. Wait for that instead of reporting the race as a failure. Gives up at
+# once if the slot is not active, and after about 48 s otherwise.
+wait_for_container() {
+  local name=$1 unit=$2 i
+  for ((i = 0; i < 24; i++)); do
+    if docker inspect "$name" >/dev/null 2>&1; then return 0; fi
+    case $(systemctl is-active "$unit" || true) in
+      active | activating) ;;
+      *) return 1 ;;
+    esac
+    sleep 2
+  done
+  return 1
 }
 
 check_containers() {
@@ -158,8 +183,8 @@ check_containers() {
   want_mem=$(to_bytes "$(setting 1 SLOT_MEMORY)")
   for ((n = 1; n <= SLOT_COUNT; n++)); do
     name=gh-runner-$n
-    if ! docker inspect "$name" >/dev/null 2>&1; then
-      fail "container $name is not running (a slot between jobs, or one that was refused, has none)"
+    if ! wait_for_container "$name" "gh-runner@$n.service"; then
+      fail "container $name is not running (its slot is not active, or no container appeared within about 48 s)"
       continue
     fi
     line=$(docker inspect -f '{{.HostConfig.Privileged}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.AutoRemove}} {{.Config.Image}}' "$name")
