@@ -110,7 +110,7 @@ Then, once:
    sudo docker pull ghcr.io/<owner>/runner-ubuntu-26.04@sha256:<digest>
    ```
 
-3. **Verify the attestation** (anywhere `gh` is logged in):
+3. **Verify the attestation** (needs `gh` 2.49 or newer, logged in; it prints nothing on success when stdout is not a terminal, so check the exit code or add `--format json`):
 
    ```bash
    gh attestation verify oci://ghcr.io/<owner>/runner-ubuntu-26.04@sha256:<digest> --owner <owner>
