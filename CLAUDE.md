@@ -215,3 +215,23 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
   It also covers repository settings, so the key is a high-value secret.
 - GitHub removes offline ephemeral runners automatically after one day; cleanup on stop just keeps
   the list tidy.
+
+<!-- vibe-env:begin -->
+## Environment (vibe-env)
+
+- Disposable Debian on WSL2 (created by vibe-env). Windows is not reachable from here.
+- Repos live under `~/projects`. This project is `~/projects/gh-wsl-runners`.
+- You have no root. Do not use `sudo` or `apt`. Install tools and runtimes with
+  mise: add them to `.mise.toml`, then run `mise install`.
+- `git` and `gh` are logged in. Never print or read credentials.
+- If Docker was set up it is rootless (`docker context use rootless`).
+
+## Working rules (vibe-env)
+
+- Work in small steps and commit often with clear messages.
+- Delete branches after merging, on GitHub and locally: `gh pr merge --delete-branch`,
+  then `git switch main && git pull --prune && git branch -d <branch>`.
+- Anything not pushed is lost when the environment is destroyed. Push before
+  you finish: `git push`.
+- Keep this file up to date with build, test and run commands.
+<!-- vibe-env:end -->

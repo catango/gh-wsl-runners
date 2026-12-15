@@ -8,7 +8,11 @@
       "Bash(shellcheck *)",
       "Bash(systemd-analyze verify *)",
       "Bash(actionlint *)",
-      "Bash(hadolint *)"
+      "Bash(hadolint *)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(mise:*)"
     ],
     "ask": [
       "Bash(git push *)",
@@ -19,7 +23,12 @@
       "Read(**/*.pem)",
       "Read(**/*.key)",
       "Read(./config/runners.env)",
-      "Read(//etc/gh-runners/**)"
+      "Read(//etc/gh-runners/**)",
+      "Bash(sudo:*)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.ssh/**)"
     ]
   }
 }

@@ -1,0 +1,4 @@
+# Tool versions for this project. Install with: mise install
+[tools]
+# node = "lts"
+# python = "3.13"
