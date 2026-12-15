@@ -122,7 +122,9 @@ ENV AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
 
 # Inner daemon config: registry mirror on the outer daemon's docker0 (172.31.0.1:5000).
 COPY docker-daemon.json /etc/docker/daemon.json
-COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+# Not COPY --chmod: that needs BuildKit, and the runner host builds with the legacy builder (no buildx plugin).
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
 LABEL org.opencontainers.image.title="runner-ubuntu-26.04" \
       org.opencontainers.image.description="Ephemeral GitHub Actions runner with Docker-in-Docker on Ubuntu 26.04"

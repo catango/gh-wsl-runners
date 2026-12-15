@@ -10,7 +10,8 @@ Paste the output of each step back; do not paste anything from step 3 except the
 git pull && sudo docker build -t runner-test:local image/
 ```
 
-The first build takes several minutes. The build itself runs `Runner.Listener --version`, so it fails
+The first build takes several minutes. The host has no buildx plugin, so this uses the legacy builder
+(it prints a deprecation notice; the Dockerfile works with both). The build runs `Runner.Listener --version`, so it fails
 if the runner cannot start.
 
 ## 2. Inner dockerd smoke test (no GitHub involved)
