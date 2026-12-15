@@ -3,8 +3,8 @@
 # Run as root from a checkout of this repository:  sudo ./install.sh
 #
 # Scope so far: network namespace, Docker Engine, runner daemon config (Phase 1); slot scripts,
-# the gh-runner@.service template and enabling slots 1..SLOT_COUNT (Phase 3).
-# Later phases (mirror, prune timer) extend this file.
+# the gh-runner@.service template and enabling slots 1..SLOT_COUNT (Phase 3); the registry mirror
+# and the weekly prune timer (Phase 4).
 set -euo pipefail
 
 # --- Pins -------------------------------------------------------------------
@@ -271,6 +271,57 @@ configure_slots() {
   done < <(systemctl list-unit-files 'gh-runner@*.service' --state=enabled --no-legend 2>/dev/null || true)
 }
 
+# Mirror and prune files. Own flag again (not UNITS_CHANGED): these units need a daemon-reload,
+# never a dockerd restart.
+install_mirror_files() {
+  MIRROR_UNIT_CHANGED=0
+  local pair src dest mode
+  for pair in \
+    'host/runners-mirror.sh /usr/local/sbin/runners-mirror.sh 755' \
+    'host/runners-prune.sh /usr/local/sbin/runners-prune.sh 755' \
+    'host/systemd/runners-mirror.service /etc/systemd/system/runners-mirror.service 644' \
+    'host/systemd/runners-prune.service /etc/systemd/system/runners-prune.service 644' \
+    'host/systemd/runners-prune.timer /etc/systemd/system/runners-prune.timer 644'; do
+    read -r src dest mode <<<"$pair"
+    if sync_file "$REPO_DIR/$src" "$dest" "$mode"; then MIRROR_UNIT_CHANGED=1; fi
+  done
+}
+
+# Enables the weekly prune timer, and enables and starts the mirror once MIRROR_IMAGE is set and
+# pinned by digest. A running mirror is restarted when its unit changed or it runs another image
+# than MIRROR_IMAGE: that only interrupts the cache (the inner daemons fall back to Docker Hub).
+configure_mirror() {
+  ((MIRROR_UNIT_CHANGED == 0)) || systemctl daemon-reload
+  systemctl enable runners-prune.timer >/dev/null 2>&1
+  systemctl start runners-prune.timer
+  if [[ ! -f $RUNNERS_ENV ]]; then
+    log "no $RUNNERS_ENV yet: the mirror stays disabled (see docs/mirror.md)"
+    return
+  fi
+  local image running
+  image=$(env_value MIRROR_IMAGE)
+  if [[ -z $image ]]; then
+    log 'MIRROR_IMAGE is not set in runners.env: the mirror stays disabled (see docs/mirror.md)'
+    return
+  fi
+  if [[ ! $image =~ @sha256:[0-9a-f]{64}$ ]]; then
+    log 'MIRROR_IMAGE must be pinned: ...@sha256:<digest>; the mirror stays disabled'
+    return
+  fi
+  systemctl enable runners-mirror.service >/dev/null 2>&1
+  if ! systemctl is-active --quiet runners-mirror.service; then
+    log 'starting runners-mirror.service'
+    systemctl reset-failed runners-mirror.service 2>/dev/null || true
+    systemctl start runners-mirror.service
+    return
+  fi
+  running=$(docker inspect --format '{{.Config.Image}}' runners-mirror 2>/dev/null || true)
+  if ((MIRROR_UNIT_CHANGED)) || [[ $running != "$image" ]]; then
+    log 'restarting runners-mirror.service (changed unit or image)'
+    systemctl restart runners-mirror.service
+  fi
+}
+
 main() {
   check_host
   TMP=$(mktemp -d)
@@ -279,6 +330,7 @@ main() {
   install_base_packages
   install_host_files
   install_slot_files
+  install_mirror_files
   start_netns
 
   # Remember whether dockerd was already running before the package install could start it.
@@ -288,13 +340,14 @@ main() {
   install_docker
   check_docker_unit
   start_docker "$was_active"
+  configure_mirror
   configure_slots
 
-  log 'install complete (Phases 1 and 3)'
+  log 'install complete (Phases 1, 3 and 4)'
   printf '    dockerd network namespace: %s\n' \
     "$(ip netns identify "$(systemctl show docker.service -p MainPID --value)" 2>/dev/null || echo 'unknown')"
   printf '    docker %s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 'unreachable')"
-  printf '    next: sudo scripts/check-phase1.sh, then see docs/slots.md and run sudo scripts/check-phase3.sh\n'
+  printf '    next: sudo scripts/check-phase1.sh, then see docs/slots.md and docs/mirror.md, and run sudo scripts/check-phase3.sh and scripts/check-phase4.sh\n'
 }
 
 # Sourcing this file (scripts/test-slots.sh does) defines the functions without deploying anything.

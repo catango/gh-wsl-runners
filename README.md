@@ -11,6 +11,7 @@ runners. **Never attach self-hosted runners to this repository** or to any publi
 - GitHub App setup: [`docs/github-app-setup.md`](docs/github-app-setup.md)
 - Repository settings: [`docs/repository-settings.md`](docs/repository-settings.md)
 - Runner slots (setup, acceptance, operations): [`docs/slots.md`](docs/slots.md)
+- Registry mirror and prune timer (setup, acceptance, operations): [`docs/mirror.md`](docs/mirror.md)
 - Smoke-test template for a private repo: [`examples/runner-smoke/`](examples/runner-smoke/)
 
 Workflows in the private target repositories use:

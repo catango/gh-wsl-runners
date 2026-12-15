@@ -1,0 +1,31 @@
+name: runner-mirror-test
+
+# Phase 4 acceptance (docs/mirror.md): a Docker Hub image pulled twice inside a job goes through the
+# registry mirror of the runner host. Run it after `sudo scripts/check-phase4.sh` passes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pull:
+    runs-on: [self-hosted, wsl-ubuntu-26.04]
+    env:
+      # Any small Docker Hub image the mirror has not cached yet. Pinned so the test is repeatable.
+      IMAGE: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+    steps:
+      - name: The inner daemon knows the mirror
+        run: |
+          docker info --format 'mirrors: {{json .RegistryConfig.Mirrors}}'
+      - name: First pull
+        run: |
+          start=$(date +%s%N)
+          docker pull "$IMAGE"
+          echo "first pull: $((($(date +%s%N) - start) / 1000000)) ms"
+      - name: Remove it and pull again
+        run: |
+          docker rmi "$IMAGE"
+          start=$(date +%s%N)
+          docker pull "$IMAGE"
+          echo "second pull: $((($(date +%s%N) - start) / 1000000)) ms"

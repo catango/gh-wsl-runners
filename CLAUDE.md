@@ -119,9 +119,11 @@ Slot count and limits come from config, not code.
 | `slots/lib/common.sh` | drafted, unit-tested | Shared helpers: API calls (Authorization on stdin, no redirects), exit-code classes (0 / 1 transient / 78 config), backoff |
 | `scripts/test-slots.sh` | drafted | Tests of `slots/lib/*.sh` with stub `curl` and `docker` (part of `scripts/lint.sh`, runs in CI) |
 | `image/Dockerfile`, `image/entrypoint.sh` | done: published, attested, tested on the real host and end to end with a JIT config (2026-12-15) | Ubuntu 26.04 runner image with DinD |
-| `host/systemd/runners-mirror.service` | **to implement** | Pull-through cache container |
-| `host/systemd/runners-prune.{service,timer}` | **to implement** | Outer daemon image/volume pruning |
-| `install.sh` | Phases 1 and 3 (netns, Docker, slot scripts and unit, enables slots 1..`SLOT_COUNT`); later phases extend | Idempotent deploy into `gh-runners` |
+| `host/runners-mirror.sh`, `host/systemd/runners-mirror.service` | drafted, tests with stubs, not yet run on the host | Pull-through cache container (refuses an image not pinned by digest, exit 78) |
+| `host/runners-prune.sh`, `host/systemd/runners-prune.{service,timer}` | drafted, tests with stubs, not yet run on the host | Weekly outer-daemon pruning: keeps the pinned runner and mirror images, never the mirror volume |
+| `scripts/test-host.sh` | drafted | Tests of the mirror and prune scripts and `configure_mirror` (stub `docker`, `systemctl`; part of `scripts/lint.sh`) |
+| `scripts/check-phase4.sh`, `docs/mirror.md` | drafted | Host-side mirror and prune report, and the setup, acceptance and operations steps |
+| `install.sh` | Phases 1, 3 and 4 (netns, Docker, slot scripts and unit, enables slots 1..`SLOT_COUNT`, mirror and prune timer) | Idempotent deploy into `gh-runners` |
 | `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint included) |
 | `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
 | `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows | Creates the `gh-runners` distro with `wsl.exe` (cmd wrapper) and provisions it (wsl.conf, admin user, git, clone) |
@@ -249,6 +251,25 @@ Design notes (Phase 3):
 `172.31.0.1:5000`. Weekly prune timer for the outer daemon (keep the pinned runner image).
 Acceptance: second pull of a Docker Hub image inside a job is served by the mirror.
 
+Status: scripts, units, `install.sh` step, `scripts/check-phase4.sh` and `docs/mirror.md` are written and
+tested with stubs; the acceptance runs on the real host (`docs/mirror.md`). The image is `registry` 3.1.3,
+pinned by digest in `MIRROR_IMAGE` (approved 2026-12-15; its release is 14 days old on 2026-12-17, so deploy
+from then on). 3.1.3 and 3.1.4 fix pull-through cache security issues that 3.1.2 lacks; move to 3.1.4 or
+later once it is 14 days old.
+
+Design notes (Phase 4):
+- `MIRROR_IMAGE` lives in `runners.env`, not in code: `runners-mirror.sh` refuses (exit 78, no restart) an
+  image that is not pinned by digest or a `MIRROR_ADDR` on all interfaces. `install.sh` starts the mirror
+  only when it is set and pinned, and restarts it when the unit or the image changed (that only
+  interrupts the cache; the inner daemons fall back to Docker Hub, which is Docker's documented behaviour
+  and is not yet tested here).
+- The prune script removes images one by one with `docker image rm` and never forces: `docker image prune
+  -a` would remove the runner image in the ten seconds between two jobs of a slot. Volumes: only
+  `docker volume prune` without `--all`, so the mirror's named volume is never touched.
+- Suspected, not measured: `slot-cleanup.sh` runs `docker rm -f` without `-v`, so a slot killed on timeout
+  may leave its anonymous volume behind. The prune timer collects such volumes; measure on the host
+  (`docker system df`, `docker volume ls`) before changing the script.
+
 **Phase 5 – Smoke test.** The human creates a **private** repo from `examples/runner-smoke/`,
 installs the App on it, and assigns all slots to it.
 Acceptance: with 3 slots, 3 jobs run, 3 queue, 6 distinct hostnames, `docker run` works in every job.
@@ -327,6 +348,7 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
 - Deploy (human, inside `gh-runners`): `git pull && sudo ./install.sh`. Docker Engine is pinned in
   `install.sh` and held with `apt-mark hold`; change the pins there to upgrade.
 - Phase 3 (human, inside `gh-runners`): fill `/etc/gh-runners/runners.env`, `git pull && sudo ./install.sh`, then `sudo scripts/check-phase3.sh`; scenarios in `docs/slots.md`.
+- Phase 4 (human, inside `gh-runners`): add `MIRROR_IMAGE` to `runners.env` (`config/runners.env.example`), `git pull && sudo ./install.sh`, then `sudo scripts/check-phase4.sh`; acceptance job in `docs/mirror.md`.
 - Phase 1 acceptance (human, inside `gh-runners`, after `install.sh`): `sudo scripts/check-phase1.sh`.
   Read-only; prints PASS/FAIL with evidence plus diagnostics, saves the report under `/tmp` and
   prints its path. Paste the output back. The other-distro isolation check stays manual.
