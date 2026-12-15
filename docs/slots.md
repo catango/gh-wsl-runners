@@ -99,6 +99,23 @@ sudo systemctl reset-failed gh-runner@3
 sudo systemctl start gh-runner@3
 ```
 
+### Running 4b to 4d automatically
+
+`scripts/accept-phase3.sh` does 4b, 4c and 4d in that order and records the evidence. It needs
+`SLOT_COUNT=3` with all three slots on the smoke repository and your own `gh` login (it runs `gh`
+as the user who called `sudo`):
+
+```bash
+sudo scripts/accept-phase3.sh          # or name scenarios: sudo scripts/accept-phase3.sh 4c
+```
+
+It starts one smoke workflow run, stops and starts slot 1, and during 4d points slot 3 at the
+public repository (`PUBLIC_REPO`, default `gh-wsl-runners`) and puts it back, also on Ctrl-C. Run it
+while no other jobs are queued; it refuses to start 4b and 4d otherwise. Paste `report.txt` from the
+output directory it prints (host and owner are masked). `jobs.json` holds repository URLs: keep it
+local. The script takes a few minutes: it waits for all slots to listen, for the run to finish and
+for slot 3 to come back.
+
 ## 5. Operations
 
 - **Change the count:** edit `SLOT_COUNT`, run `sudo ./install.sh`. Slots above the new count are

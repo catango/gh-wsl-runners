@@ -125,6 +125,7 @@ Slot count and limits come from config, not code.
 | `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint included) |
 | `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
 | `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows | Creates the `gh-runners` distro with `wsl.exe` (cmd wrapper) and provisions it (wsl.conf, admin user, git, clone) |
+| `scripts/accept-phase3.sh` | drafted, jq filters tested on sample data, not yet run on the host | Automates acceptance scenarios 4b-4d on the host and writes a masked report (see `docs/slots.md`) |
 | `scripts/check-phase3.sh`, `docs/slots.md` | drafted | Host-side slot state report (installed files, config shape, units, containers, registered runners) and the setup, acceptance and operations steps |
 | `scripts/check-phase1.sh` | drafted | Host-side Phase 1 acceptance checks and diagnostics report (run as root in `gh-runners`) |
 | `.github/workflows/image-check.yml` | drafted | Build-only PR check of the image plus a privileged dind smoke test (read-only, no push) |
