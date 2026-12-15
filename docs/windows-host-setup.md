@@ -42,7 +42,11 @@ distro (`host\bootstrap-distro.sh`):
 - writes `/etc/wsl.conf` with `systemd=true` and the default user `runneradmin`,
 - creates `runneradmin` in the `sudo` group and asks you for its password (skip with
   `--no-password`; it is only needed for `sudo` in a shell),
-- installs `git`, `openssl`, `sudo` and clones the repository to `~/gh-wsl-runners`,
+- installs `git`, `openssl`, `sudo`, `unattended-upgrades` and clones the repository to
+  `~/gh-wsl-runners`,
+- upgrades every installed package (`apt-get full-upgrade`; the Docker packages are held by
+  `install.sh`, so they stay at their pins) and turns on daily security updates
+  (see "Updates" below),
 - restarts the distro so `wsl.conf` applies and waits until systemd is up,
 - installs `--env` as `/etc/gh-runners/runners.env` and `--key` as `/etc/gh-runners/app.pem`
   (root, `0600`). Byte-order marks and Windows line ends are removed, a trailing comment or a
@@ -77,6 +81,24 @@ wsl --import gh-runners C:\WSL\gh-runners C:\WSL\images\ubuntu-26.04-wsl.tar --v
 ```
 
 Afterwards `gh-runners.cmd status` should show `systemd: running` or `degraded`.
+
+### Updates
+
+Setup upgrades the distro's packages each time it runs (the distro restarts right after), and
+`unattended-upgrades` then installs Ubuntu security updates daily through the `apt-daily` timers. It
+never reboots. Docker Engine and containerd are excluded twice: they are held, and the drop-in
+`/etc/apt/apt.conf.d/52gh-runners-unattended-upgrades` blacklists them, so they only change when you
+change the pins in `install.sh`. A daily update of another package can restart a service while a job
+is running; if that matters to you, stop the timers: `sudo systemctl disable --now
+apt-daily-upgrade.timer`.
+
+Check it (inside the distro, `gh-runners.cmd shell`):
+
+```bash
+systemctl list-timers 'apt-daily*' --no-pager
+sudo unattended-upgrade --dry-run --debug 2>&1 | grep -i 'allowed origins\|blacklist\|packages that will be upgraded'
+apt-mark showhold
+```
 
 ## 3. Keep the distro running
 

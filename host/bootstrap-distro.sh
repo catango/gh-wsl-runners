@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Provisions a fresh Ubuntu 26.04 WSL distro as the runner host. Run as root inside the new distro;
 # gh-runners.cmd streams this file in and calls it:
-#   bootstrap-distro.sh provision [REPO_URL]   wsl.conf, admin user, git, optional clone
+#   bootstrap-distro.sh provision [REPO_URL]   wsl.conf, package upgrade, unattended upgrades, admin user,
+#                                              git, optional clone
 #   bootstrap-distro.sh needs-password          exit 0 when the admin user has no password yet
 #   bootstrap-distro.sh wait-systemd [SECONDS]  wait until systemd has finished booting
 #   bootstrap-distro.sh install-env             runners.env from stdin to /etc/gh-runners (0600)
@@ -13,10 +14,11 @@ set -euo pipefail
 ADMIN_USER=runneradmin
 CLONE_NAME=gh-wsl-runners
 # openssl checks the App key before it is installed.
-PACKAGES=(ca-certificates git sudo openssl)
-# The next two can be overridden for tests.
+PACKAGES=(ca-certificates git sudo openssl unattended-upgrades)
+# The next three can be overridden for tests.
 CONFIG_DIR=${GH_RUNNERS_CONFIG_DIR:-/etc/gh-runners}
 CHECKOUT=${GH_RUNNERS_CHECKOUT:-/home/$ADMIN_USER/$CLONE_NAME}
+APT_CONF_DIR=${GH_RUNNERS_APT_CONF_DIR:-/etc/apt/apt.conf.d}
 TMPFILE=''
 
 log() { printf '==> %s\n' "$*"; }
@@ -60,6 +62,23 @@ EOF
   log 'wrote /etc/wsl.conf'
 }
 
+# apt_retry CMD...: runs an apt-get command, and again after a pause when it fails (the same helper
+# as in install.sh: this file is streamed in alone, so it cannot source it). Ubuntu mirrors
+# sometimes serve an index that is being replaced; a few minutes later the same command works.
+# APT_ATTEMPTS (default 4) and APT_RETRY_SLEEP (default 30 s, times the attempt number) override.
+apt_retry() {
+  local attempts=${APT_ATTEMPTS:-4} pause=${APT_RETRY_SLEEP:-30} n=1
+  until "$@"; do
+    if ((n >= attempts)); then
+      printf 'error: %s failed %d times\n' "$*" "$n" >&2
+      return 1
+    fi
+    log "apt-get failed (attempt $n of $attempts); retrying in $((pause * n)) s"
+    sleep "$((pause * n))"
+    n=$((n + 1))
+  done
+}
+
 install_packages() {
   local missing=() pkg
   for pkg in "${PACKAGES[@]}"; do
@@ -68,8 +87,56 @@ install_packages() {
   done
   if ((${#missing[@]} > 0)); then
     log "installing packages: ${missing[*]}"
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+    apt_retry apt-get update -qq
+    apt_retry env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+  fi
+}
+
+# Brings the installed packages up to date. Packages on hold (Docker Engine and containerd, held
+# by install.sh) stay where they are, so the pinned versions are never moved here. Config files
+# that were changed locally are kept. Runs on every setup, when the distro restarts right after.
+upgrade_system() {
+  log 'upgrading installed packages (apt-get full-upgrade; held packages stay)'
+  apt_retry apt-get update -qq
+  apt_retry env DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y -qq \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+}
+
+# write_if_changed DEST: stdin becomes DEST (root, 0644) unless it already has that content.
+write_if_changed() {
+  local dest=$1 new
+  new=$(mktemp)
+  cat >"$new"
+  if [[ -f $dest ]] && cmp -s "$new" "$dest"; then
+    rm -f "$new"
+    return 0
+  fi
+  install -D -m 0644 "$new" "$dest"
+  rm -f "$new"
+  log "wrote $dest"
+}
+
+# Daily security updates through unattended-upgrades. Its packaged defaults (50unattended-upgrades)
+# allow only the Ubuntu security pockets; the Docker repo is not among them. The drop-in below
+# also blacklists Docker and containerd, and never reboots (there is no reboot in WSL).
+configure_unattended_upgrades() {
+  write_if_changed "$APT_CONF_DIR/20auto-upgrades" <<'CONF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+CONF
+  write_if_changed "$APT_CONF_DIR/52gh-runners-unattended-upgrades" <<'CONF'
+// Managed by gh-wsl-runners (host/bootstrap-distro.sh). Docker is pinned by install.sh.
+Unattended-Upgrade::Package-Blacklist {
+  "docker-ce";
+  "docker-ce-cli";
+  "containerd.io";
+};
+Unattended-Upgrade::Automatic-Reboot "false";
+CONF
+  # The package enables its timers; on a distro that is already running make sure of it.
+  if [[ -d /run/systemd/system ]]; then
+    systemctl enable apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 \
+      || log 'warning: could not enable apt-daily timers'
   fi
 }
 
@@ -105,6 +172,8 @@ provision() {
   check_host
   write_wsl_conf
   install_packages
+  upgrade_system
+  configure_unattended_upgrades
   ensure_admin_user
   clone_repo "$url"
   log 'provisioning done'
@@ -227,15 +296,18 @@ deploy() {
   log 'install.sh finished and all checks passed'
 }
 
-case "${1:-}" in
-  provision) provision "${2:-}" ;;
-  needs-password) needs_password ;;
-  wait-systemd) wait_systemd "${2:-}" ;;
-  install-env) install_env ;;
-  install-key) install_key ;;
-  deploy) deploy ;;
-  *)
-    echo "usage: $0 provision [REPO_URL] | needs-password | wait-systemd [SECONDS] | install-env | install-key | deploy" >&2
-    exit 2
-    ;;
-esac
+# Sourced by the tests: only run the subcommand when executed.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  case "${1:-}" in
+    provision) provision "${2:-}" ;;
+    needs-password) needs_password ;;
+    wait-systemd) wait_systemd "${2:-}" ;;
+    install-env) install_env ;;
+    install-key) install_key ;;
+    deploy) deploy ;;
+    *)
+      echo "usage: $0 provision [REPO_URL] | needs-password | wait-systemd [SECONDS] | install-env | install-key | deploy" >&2
+      exit 2
+      ;;
+  esac
+fi
