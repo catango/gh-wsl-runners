@@ -36,16 +36,19 @@ fi
 # that while processes sit in the cgroup itself ("no internal processes"), so move everything into
 # a child first, then delegate the controllers. Same approach as the upstream docker:dind image.
 setup_cgroup_v2() {
-  local root=/sys/fs/cgroup pid controller
+  local root=/sys/fs/cgroup pid pids controller err
   [[ -f $root/cgroup.controllers ]] || return 0
   mkdir -p "$root/init" 2>/dev/null \
     || die "$root is read-only: start the container with --privileged"
-  while read -r pid; do
+  # Read the whole list before moving anything: streaming cgroup.procs while processes leave it
+  # makes the reader skip entries, and any process left behind makes delegation fail with EBUSY.
+  pids=$(<"$root/cgroup.procs")
+  for pid in $pids; do
     echo "$pid" >"$root/init/cgroup.procs" 2>/dev/null || true
-  done <"$root/cgroup.procs"
+  done
   for controller in $(<"$root/cgroup.controllers"); do
-    echo "+$controller" >"$root/cgroup.subtree_control" 2>/dev/null \
-      || log "warning: could not delegate cgroup controller $controller"
+    err=$({ echo "+$controller" >"$root/cgroup.subtree_control"; } 2>&1) \
+      || log "warning: could not delegate cgroup controller $controller: ${err##*: }"
   done
 }
 

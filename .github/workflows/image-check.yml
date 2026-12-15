@@ -57,8 +57,14 @@ jobs:
 
       - name: Inner dockerd starts (privileged, volume on /var/lib/docker)
         run: |
+          set -o pipefail
           docker run --rm --privileged -v /var/lib/docker runner-image:ci \
-            bash -c 'docker info --format "server={{.ServerVersion}} driver={{.Driver}} cgroup={{.CgroupDriver}}/{{.CgroupVersion}}" && docker network create smoke && docker network rm smoke'
+            bash -c 'docker info --format "server={{.ServerVersion}} driver={{.Driver}} cgroup={{.CgroupDriver}}/{{.CgroupVersion}}" && docker network create smoke && docker network rm smoke' 2>&1 | tee dind.log
+          # cpu, memory and pids must be delegated to the inner dockerd, or --cpus/--memory break.
+          if grep -E 'could not delegate cgroup controller (cpu|memory|pids)\b' dind.log; then
+            echo 'cgroup delegation failed' >&2
+            exit 1
+          fi
 
       - name: Entrypoint refuses to run without a JIT config
         run: |
