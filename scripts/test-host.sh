@@ -40,11 +40,14 @@ EOF
 cat >"$STUBS/systemctl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG/systemctl.calls"
-if [[ ${1:-} == is-active ]]; then
-  [[ -f $STUB_LOG/state.${*: -1} ]]
-else
-  exit 0
-fi
+case ${1:-} in
+  is-active) [[ -f $STUB_LOG/state.${*: -1} ]] ;;
+  is-system-running)
+    echo "${SYSTEMD_STATE:-running}"
+    [[ ${SYSTEMD_STATE:-running} == running ]]
+    ;;
+  *) exit 0 ;;
+esac
 EOF
 chmod +x "$STUBS/docker" "$STUBS/systemctl"
 
@@ -190,6 +193,127 @@ reset; mconf "MIRROR_IMAGE=$MIRROR_REF"; echo active >"$LOG/state.runners-mirror
 CHANGED=1 run cm
 check 'a changed unit restarts the running mirror and reloads systemd' bash -c "$(declare -f mirror_restarted); LOG='$LOG'; mirror_restarted && grep -qx daemon-reload '$LOG/systemctl.calls'"
 unset CHANGED
+
+# --- host/bootstrap-distro.sh (config files, systemd wait, deploy) ------------------------------
+echo 'host/bootstrap-distro.sh (install-env, install-key, wait-systemd, deploy)'
+BOOT=$ROOT/host/bootstrap-distro.sh
+export GH_RUNNERS_ALLOW_NONROOT=1
+CFG=$T/etc-gh-runners
+export GH_RUNNERS_CONFIG_DIR=$CFG
+boot() { run env "$@"; }
+feed() { # feed TEXT SUBCOMMAND: stdin = TEXT
+  local text=$1
+  shift
+  rc=0
+  out=$(printf '%b' "$text" | "$BOOT" "$@" 2>&1) || rc=$?
+}
+mode_of() { stat -c %a "$1"; }
+cfg_reset() { rm -rf "$CFG"; reset; }
+
+cfg_reset
+feed '\xEF\xBB\xBFGITHUB_OWNER=o\r\n# a comment\r\nSLOT_COUNT=3\r\n' install-env
+check 'install-env installs the file' rc_is 0
+check 'it is mode 0600' test "$(mode_of "$CFG/runners.env")" = 600
+check 'the config directory is 0700' test "$(mode_of "$CFG")" = 700
+check 'a BOM and CRLF line ends from Windows are removed' bash -c "[[ \$(cat '$CFG/runners.env') == \$'GITHUB_OWNER=o\n# a comment\nSLOT_COUNT=3' ]] && ! grep -q \$'\r' '$CFG/runners.env' && head -c 3 '$CFG/runners.env' | grep -q '^GIT'"
+check 'no temp file is left behind' bash -c "[[ -z \$(ls -A '$CFG' | grep '^\.incoming') ]]"
+feed 'GITHUB_OWNER=o\n# a comment\nSLOT_COUNT=3\n' install-env
+check 'the same content again leaves no backup' test ! -e "$CFG/runners.env.bak"
+feed 'GITHUB_OWNER=other\n' install-env
+check 'new content replaces the file' has "$CFG/runners.env" 'GITHUB_OWNER=other'
+check 'and the previous file is kept as runners.env.bak, 0600' bash -c "grep -q 'GITHUB_OWNER=o' '$CFG/runners.env.bak' && [[ \$(stat -c %a '$CFG/runners.env.bak') == 600 ]]"
+cp "$CFG/runners.env" "$T/before.env"
+feed 'GITHUB_OWNER=ok\nthis is not a setting SECRETMARK\n' install-env
+check 'a line that is not NAME=value is refused' rc_is 1
+check 'the message names the line number only, not its content' bash -c "grep -q 'line 2' <<<'$out' && ! grep -q SECRETMARK <<<'$out'"
+check 'and the installed file is untouched' cmp -s "$CFG/runners.env" "$T/before.env"
+feed 'GITHUB_OWNER=ok\nRUNNER_LABELS=a,b # why\n' install-env
+check 'a trailing comment is refused (systemd does not allow it)' rc_is 1
+feed 'GITHUB_OWNER=your-user\n' install-env
+check 'the example owner value is refused' rc_is 1
+feed '' install-env
+check 'empty input is refused' rc_is 1
+feed '\r\n\r\n' install-env
+check 'input with only blank lines is refused' rc_is 1
+check 'all refusals left the file as it was' cmp -s "$CFG/runners.env" "$T/before.env"
+
+# install-key with the throwaway key the test makes itself (never a real key)
+openssl genrsa -out "$T/test.pem" 2048 2>/dev/null
+cfg_reset
+printf 'GITHUB_OWNER=o\n' >/dev/null
+KEY=$(sed 's/$/\r/' "$T/test.pem")
+feed "$KEY\r\n" install-key
+check 'a valid key (with CRLF line ends) is installed' rc_is 0
+check 'at the default path, mode 0600' test "$(mode_of "$CFG/app.pem")" = 600
+check 'and is still a valid key' openssl rsa -check -noout -in "$CFG/app.pem" >/dev/null
+check 'its content is not printed' bash -c "! grep -q 'PRIVATE KEY' <<<'$out'"
+cfg_reset
+feed 'not a key SECRETMARK\n' install-key
+check 'an invalid key is refused' rc_is 1
+check 'nothing of the input is echoed' bash -c "! grep -q SECRETMARK <<<'$out'"
+check 'and nothing is installed' test ! -e "$CFG/app.pem"
+cfg_reset; mkdir -p "$CFG"; printf 'GITHUB_APP_KEY_FILE=%s/custom.pem\n' "$CFG" >"$CFG/runners.env"
+feed "$KEY\n" install-key
+check 'the path comes from GITHUB_APP_KEY_FILE in runners.env' test -f "$CFG/custom.pem"
+cfg_reset; mkdir -p "$CFG"; printf 'GITHUB_APP_KEY_FILE=/etc/elsewhere/app.pem\n' >"$CFG/runners.env"
+feed "$KEY\n" install-key
+check 'a key path outside the config directory is refused' rc_is 1
+cfg_reset; mkdir -p "$CFG"; printf 'GITHUB_APP_KEY_FILE=%s/../escape.pem\n' "$CFG" >"$CFG/runners.env"
+feed "$KEY\n" install-key
+check 'and so is one with ..' rc_is 1
+
+# wait-systemd
+reset
+boot SYSTEMD_STATE=running "$BOOT" wait-systemd 5
+check 'wait-systemd accepts running' rc_is 0
+boot SYSTEMD_STATE=degraded "$BOOT" wait-systemd 5
+check 'and degraded' rc_is 0
+boot SYSTEMD_STATE=offline "$BOOT" wait-systemd 5
+check 'but not a distro without systemd' rc_is 1
+
+# deploy: a fake checkout whose install.sh and check scripts only record that they ran
+CO=$T/checkout
+# shellcheck disable=SC2016  # the generated scripts expand these variables when they run
+mk_checkout() {
+  rm -rf "$CO"
+  mkdir -p "$CO/.git" "$CO/scripts"
+  printf '#!/usr/bin/env bash\necho install >>"$STUB_LOG/deploy.calls"\nexit "${INSTALL_RC:-0}"\n' >"$CO/install.sh"
+  local n
+  for n in 1 3 4; do
+    printf '#!/usr/bin/env bash\necho check%s >>"$STUB_LOG/deploy.calls"\nexit "${CHECK%s_RC:-0}"\n' "$n" "$n" >"$CO/scripts/check-phase$n.sh"
+  done
+  chmod +x "$CO/install.sh"
+}
+cat >"$STUBS/runuser" <<'EOF'
+#!/usr/bin/env bash
+echo "pull $*" >>"$STUB_LOG/deploy.calls"
+exit "${PULL_RC:-0}"
+EOF
+chmod +x "$STUBS/runuser"
+dep() { run env GH_RUNNERS_CHECKOUT="$CO" "$@" "$BOOT" deploy; }
+calls() { tr '\n' ' ' <"$LOG/deploy.calls" 2>/dev/null; }
+cfg_reset; mk_checkout
+dep
+check 'deploy without runners.env: pull, install, then only the Phase 1 check' bash -c "[[ \$(tr '\n' ' ' <'$LOG/deploy.calls') == 'pull -u runneradmin -- env HOME=/home/runneradmin git -C $CO pull --ff-only --quiet install check1 ' ]] && [[ $rc == 0 ]]"
+cfg_reset; mk_checkout; mkdir -p "$CFG"; printf 'GITHUB_OWNER=o\n' >"$CFG/runners.env"
+dep
+check 'with runners.env the slot check runs too' bash -c "[[ \$(grep -c '^check' '$LOG/deploy.calls') == 2 ]] && grep -qx check3 '$LOG/deploy.calls' && ! grep -qx check4 '$LOG/deploy.calls'"
+cfg_reset; mk_checkout; mkdir -p "$CFG"; printf 'GITHUB_OWNER=o\nMIRROR_IMAGE=x@sha256:1\n' >"$CFG/runners.env"
+dep
+check 'with MIRROR_IMAGE set the mirror check runs as well' grep -qx check4 "$LOG/deploy.calls"
+cfg_reset; mk_checkout; rm -rf "$CO/.git"
+dep
+check 'no checkout: error, nothing runs' bash -c "[[ $rc == 1 ]] && [[ ! -e '$LOG/deploy.calls' ]]"
+cfg_reset; mk_checkout
+dep PULL_RC=1
+check 'a failed git pull stops before install.sh' bash -c "[[ $rc == 1 ]] && ! grep -qx install '$LOG/deploy.calls'"
+cfg_reset; mk_checkout
+dep INSTALL_RC=1
+check 'a failed install.sh stops before the checks' bash -c "[[ $rc == 1 ]] && ! grep -q '^check' '$LOG/deploy.calls'"
+cfg_reset; mk_checkout
+dep CHECK1_RC=1
+check 'a failing check exits 3 (installed, but not healthy)' rc_is 3
+check 'and the message says so' out_has 'reported failures'
 
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"

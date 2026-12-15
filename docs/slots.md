@@ -16,6 +16,10 @@ configuration holds the JIT config (`docker inspect` shows it to root and to the
 
 ## 2. Configure
 
+With `gh-runners.cmd setup --env FILE --key FILE` (`docs/windows-host-setup.md`) the Windows-side
+files are installed for you and this section and section 3 run automatically; the commands below are
+the manual route.
+
 ```bash
 sudo install -d -m 0700 /etc/gh-runners
 sudo install -o root -g root -m 0600 config/runners.env.example /etc/gh-runners/runners.env

@@ -126,7 +126,7 @@ Slot count and limits come from config, not code.
 | `install.sh` | Phases 1, 3 and 4 (netns, Docker, slot scripts and unit, enables slots 1..`SLOT_COUNT`, mirror and prune timer) | Idempotent deploy into `gh-runners` |
 | `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint included) |
 | `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
-| `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows | Creates the `gh-runners` distro with `wsl.exe` (cmd wrapper) and provisions it (wsl.conf, admin user, git, clone) |
+| `gh-runners.cmd`, `host/bootstrap-distro.sh` | drafted, untested on Windows (the bash side is unit-tested in `scripts/test-host.sh`) | Full setup from `cmd.exe` with no shell in the distro: creates the `gh-runners` distro with `wsl.exe`, provisions it (wsl.conf, admin user, git, clone), waits for systemd, installs `runners.env` and the App key from Windows files (BOM/CRLF stripped, validated, never echoed), runs `install.sh` and the check scripts |
 | `scripts/accept-phase3.sh` | done: ran 4b-4d on the host (2026-12-15) | Automates acceptance scenarios 4b-4d on the host and writes a masked report (see `docs/slots.md`) |
 | `scripts/check-phase3.sh`, `docs/slots.md` | drafted | Host-side slot state report (installed files, config shape, units, containers, registered runners) and the setup, acceptance and operations steps |
 | `scripts/check-phase1.sh` | drafted | Host-side Phase 1 acceptance checks and diagnostics report (run as root in `gh-runners`) |
@@ -353,7 +353,7 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
   `systemd-analyze verify` on a staged root, actionlint, and a check that no workflow in this repo
   targets self-hosted runners). Keep it green before every commit.
 - Versions in `scripts/install-lint-tools.sh` (CI) and `.mise.toml` (local) must stay in step.
-- Create the runner distro (human, Windows `cmd.exe`): `gh-runners.cmd setup <repo-url>`. `*.cmd` files must stay CRLF (`.gitattributes`); `host/bootstrap-distro.sh` is the Linux side.
+- Create and deploy the runner distro (human, Windows `cmd.exe`): `gh-runners.cmd setup <repo-url> --env <runners.env> --key <app.pem>` (no shell in the distro needed; rerun to update; `--no-deploy`, `--no-password`). `*.cmd` files must stay CRLF (`.gitattributes`); `host/bootstrap-distro.sh` is the Linux side.
 - Deploy (human, inside `gh-runners`): `git pull && sudo ./install.sh`. Docker Engine is pinned in
   `install.sh` and held with `apt-mark hold`; change the pins there to upgrade.
 - Phase 3 (human, inside `gh-runners`): fill `/etc/gh-runners/runners.env`, `git pull && sudo ./install.sh`, then `sudo scripts/check-phase3.sh`; scenarios in `docs/slots.md`.
