@@ -116,8 +116,9 @@ Slot count and limits come from config, not code.
 | `image/Dockerfile`, `image/entrypoint.sh` | **to implement** | Ubuntu 26.04 runner image with DinD |
 | `host/systemd/runners-mirror.service` | **to implement** | Pull-through cache container |
 | `host/systemd/runners-prune.{service,timer}` | **to implement** | Outer daemon image/volume pruning |
-| `install.sh` | **to implement** | Idempotent deploy into `gh-runners` |
-| `.github/workflows/lint.yml` | **to implement** | shellcheck, actionlint, hadolint, unit checks on hosted runners |
+| `install.sh` | Phase 1 drafted (netns, Docker); later phases extend | Idempotent deploy into `gh-runners` |
+| `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint joins in Phase 2) |
+| `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
 | `.github/workflows/runner-image-build.yml` | **to implement** | Weekly + on-change image build and publish |
 
 ## Implementation phases
@@ -215,3 +216,33 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
   It also covers repository settings, so the key is a high-value secret.
 - GitHub removes offline ephemeral runners automatically after one day; cleanup on stop just keeps
   the list tidy.
+
+<!-- vibe-env:begin -->
+## Environment (vibe-env)
+
+- Disposable Debian on WSL2 (created by vibe-env). Windows is not reachable from here.
+- Repos live under `~/projects`. This project is `~/projects/gh-wsl-runners`.
+- You have no root. Do not use `sudo` or `apt`. Install tools and runtimes with
+  mise: add them to `.mise.toml`, then run `mise install`.
+- `git` and `gh` are logged in. Never print or read credentials.
+- If Docker was set up it is rootless (`docker context use rootless`).
+
+## Working rules (vibe-env)
+
+- Work in small steps and commit often with clear messages.
+- Delete branches after merging, on GitHub and locally: `gh pr merge --delete-branch`,
+  then `git switch main && git pull --prune && git branch -d <branch>`.
+- Anything not pushed is lost when the environment is destroyed. Push before
+  you finish: `git push`.
+- Keep this file up to date with build, test and run commands.
+<!-- vibe-env:end -->
+
+## Commands (dev distro)
+
+- `mise install` installs the lint tools pinned in `.mise.toml`.
+- `scripts/lint.sh [all|shell|json|units|actions]` runs the checks CI runs (shellcheck, `jq`,
+  `systemd-analyze verify` on a staged root, actionlint, and a check that no workflow in this repo
+  targets self-hosted runners). Keep it green before every commit.
+- Versions in `scripts/install-lint-tools.sh` (CI) and `.mise.toml` (local) must stay in step.
+- Deploy (human, inside `gh-runners`): `git pull && sudo ./install.sh`. Docker Engine is pinned in
+  `install.sh` and held with `apt-mark hold`; change the pins there to upgrade.
