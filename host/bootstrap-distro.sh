@@ -3,12 +3,21 @@
 # gh-runners.cmd streams this file in and calls it:
 #   bootstrap-distro.sh provision [REPO_URL]   wsl.conf, admin user, git, optional clone
 #   bootstrap-distro.sh needs-password          exit 0 when the admin user has no password yet
-# Idempotent. Docker and the runner stack are installed later by install.sh.
+#   bootstrap-distro.sh wait-systemd [SECONDS]  wait until systemd has finished booting
+#   bootstrap-distro.sh install-env             runners.env from stdin to /etc/gh-runners (0600)
+#   bootstrap-distro.sh install-key             the GitHub App key from stdin (0600, checked, never printed)
+#   bootstrap-distro.sh deploy                  git pull, install.sh and the check scripts
+# Idempotent. Docker and the runner stack are installed by install.sh (the deploy step).
 set -euo pipefail
 
 ADMIN_USER=runneradmin
 CLONE_NAME=gh-wsl-runners
-PACKAGES=(ca-certificates git sudo)
+# openssl checks the App key before it is installed.
+PACKAGES=(ca-certificates git sudo openssl)
+# The next two can be overridden for tests.
+CONFIG_DIR=${GH_RUNNERS_CONFIG_DIR:-/etc/gh-runners}
+CHECKOUT=${GH_RUNNERS_CHECKOUT:-/home/$ADMIN_USER/$CLONE_NAME}
+TMPFILE=''
 
 log() { printf '==> %s\n' "$*"; }
 die() {
@@ -76,7 +85,7 @@ ensure_admin_user() {
 
 # clone_repo URL: clone the public repository into the admin user's home, as that user.
 clone_repo() {
-  local url=$1 dest=/home/$ADMIN_USER/$CLONE_NAME
+  local url=$1 dest=$CHECKOUT
   if [[ -z $url ]]; then
     log "no repository URL given: clone it yourself into ~/$CLONE_NAME (docs/windows-host-setup.md)"
     return
@@ -108,11 +117,125 @@ needs_password() {
   [[ $state != P ]]
 }
 
+require_root() {
+  [[ $EUID -eq 0 || ${GH_RUNNERS_ALLOW_NONROOT:-0} == 1 ]] || die 'must run as root'
+}
+
+# After `wsl --terminate` the next start boots systemd. install.sh needs it up.
+wait_systemd() {
+  local state
+  state=$(timeout "${1:-180}" systemctl is-system-running --wait 2>/dev/null) || true
+  case $state in
+    running | degraded) log "systemd is $state" ;;
+    *) die "systemd is not up (state: ${state:-unknown}); is boot.systemd=true in /etc/wsl.conf and has the distro been restarted?" ;;
+  esac
+}
+
+# Files edited on Windows carry a UTF-8 BOM and CRLF line ends: remove both. Reads stdin.
+normalize() { sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//'; }
+
+# stage_input: stdin, normalized, into a 0600 temp file inside the config directory (same
+# filesystem, so the final install is atomic). Sets TMPFILE; removed on exit.
+stage_input() {
+  require_root
+  install -d -m 0700 "$CONFIG_DIR"
+  TMPFILE=$(umask 077 && mktemp "$CONFIG_DIR/.incoming.XXXXXX")
+  trap 'rm -f "$TMPFILE"' EXIT
+  normalize >"$TMPFILE"
+  [[ -s $TMPFILE ]] || die 'the input is empty'
+}
+
+# install_env: runners.env from stdin. Only line numbers are reported, never line contents.
+# systemd EnvironmentFile syntax: NAME=value lines and own-line comments, no trailing comments.
+install_env() {
+  stage_input
+  local n=0 settings=0 line dest=$CONFIG_DIR/runners.env
+  while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
+    [[ -z ${line//[[:space:]]/} || $line =~ ^[[:space:]]*# ]] && continue
+    settings=$((settings + 1))
+    [[ $line =~ ^[A-Z_][A-Z0-9_]*= ]] || die "runners.env line $n is neither NAME=value nor a comment"
+    [[ $line != *' #'* && $line != *$'\t#'* ]] \
+      || die "runners.env line $n has a trailing comment: systemd does not allow them, put it on its own line"
+    [[ $line != 'GITHUB_OWNER=your-user' ]] || die "runners.env line $n still has the example value for GITHUB_OWNER"
+  done <"$TMPFILE"
+  ((settings > 0)) || die 'the input has no NAME=value settings'
+  if [[ -f $dest ]] && ! cmp -s "$TMPFILE" "$dest"; then
+    install -m 0600 "$dest" "$dest.bak"
+    log "previous runners.env saved as runners.env.bak"
+  fi
+  install -m 0600 "$TMPFILE" "$dest"
+  log "installed $dest (0600)"
+}
+
+# key_path: where the App key goes: GITHUB_APP_KEY_FILE from runners.env, which must be inside the
+# config directory; /etc/gh-runners/app.pem without it. The file is parsed, never sourced.
+key_path() {
+  local p=''
+  if [[ -f $CONFIG_DIR/runners.env ]]; then
+    p=$(sed -n 's/^GITHUB_APP_KEY_FILE=//p' "$CONFIG_DIR/runners.env" | tail -n 1 | tr -d '\r' \
+      | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
+  fi
+  p=${p:-$CONFIG_DIR/app.pem}
+  [[ $p == "$CONFIG_DIR"/* && $p != *..* ]] \
+    || die "GITHUB_APP_KEY_FILE must be a path inside $CONFIG_DIR, got: $p"
+  printf '%s' "$p"
+}
+
+# install_key: the GitHub App private key from stdin. It is checked with openssl and installed
+# 0600. Nothing of its content is ever printed.
+install_key() {
+  command -v openssl >/dev/null 2>&1 || die 'openssl is not installed (run provision first)'
+  local dest
+  dest=$(key_path)
+  stage_input
+  openssl rsa -check -noout -in "$TMPFILE" >/dev/null 2>&1 \
+    || die 'the input is not a valid RSA private key (the .pem downloaded from the GitHub App settings)'
+  install -m 0600 "$TMPFILE" "$dest"
+  log "installed the App key at $dest (0600, not displayed)"
+}
+
+# run_check SCRIPT: runs one check script of the checkout; failures are counted, not fatal.
+CHECK_FAILED=0
+run_check() {
+  log "running $1"
+  if ! bash "$CHECKOUT/scripts/$1"; then
+    CHECK_FAILED=$((CHECK_FAILED + 1))
+  fi
+}
+
+# deploy: update the checkout, run install.sh, then the check scripts. Exit 3 when install.sh
+# worked but a check script reported failures.
+deploy() {
+  require_root
+  [[ -d $CHECKOUT/.git ]] || die "no checkout at $CHECKOUT: run setup with the repository URL"
+  log 'updating the checkout (git pull)'
+  runuser -u "$ADMIN_USER" -- env HOME="/home/$ADMIN_USER" git -C "$CHECKOUT" pull --ff-only --quiet \
+    || die 'git pull failed (local changes in the checkout, or it is not on a branch that tracks the remote)'
+  log 'running install.sh'
+  (cd "$CHECKOUT" && ./install.sh) || die 'install.sh failed (output above)'
+  run_check check-phase1.sh
+  # Slots and the mirror have checks once their settings exist.
+  if [[ -f $CONFIG_DIR/runners.env ]]; then
+    run_check check-phase3.sh
+    if grep -q '^MIRROR_IMAGE=.' "$CONFIG_DIR/runners.env"; then run_check check-phase4.sh; fi
+  fi
+  if ((CHECK_FAILED > 0)); then
+    log "install.sh finished, but $CHECK_FAILED check script(s) reported failures (output above)"
+    exit 3
+  fi
+  log 'install.sh finished and all checks passed'
+}
+
 case "${1:-}" in
   provision) provision "${2:-}" ;;
   needs-password) needs_password ;;
+  wait-systemd) wait_systemd "${2:-}" ;;
+  install-env) install_env ;;
+  install-key) install_key ;;
+  deploy) deploy ;;
   *)
-    echo "usage: $0 provision [REPO_URL] | needs-password" >&2
+    echo "usage: $0 provision [REPO_URL] | needs-password | wait-systemd [SECONDS] | install-env | install-key | deploy" >&2
     exit 2
     ;;
 esac
