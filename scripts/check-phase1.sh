@@ -11,9 +11,9 @@ set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 REPORT=${REPORT:-/tmp/gh-runners-phase1-$(date +%Y%m%d-%H%M%S).txt}
 NS=runners
-# Throwaway image for the container DNS check, pinned by tag and digest. It needs nslookup:
-# busybox:latest no longer ships that applet, which made the check fail without any DNS problem.
-DNS_TEST_IMAGE='alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf'
+# Throwaway image for the container checks (needs busybox applets incl. nslookup), pinned by
+# tag and digest.
+TEST_IMAGE='alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf'
 
 PASS=0
 FAIL=0
@@ -100,13 +100,22 @@ check_docker_pins() {
 check_namespace() {
   section 'Namespace and dockerd placement'
   local pid where
-  run systemctl show docker.service -p NetworkNamespacePath --value
-  if [[ $OUT == "/run/netns/$NS" ]]; then pass "docker.service NetworkNamespacePath=$OUT"; else fail "NetworkNamespacePath is '$OUT'"; fi
-
+  local host_mnt dockerd_mnt
   pid=$(systemctl show docker.service -p MainPID --value)
   where=''
   if [[ -n $pid && $pid != 0 ]]; then where=$(ip netns identify "$pid" 2>/dev/null || true); fi
   if [[ $where == "$NS" ]]; then pass "dockerd (pid $pid) runs in namespace $NS"; else fail "dockerd (pid ${pid:-none}) is in namespace '${where:-the shared one}'"; fi
+
+  # A private mount namespace hides the container root filesystems that dockerd mounts from
+  # containerd and runc: every container then fails to find its executables.
+  host_mnt=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+  dockerd_mnt=''
+  if [[ -n $pid && $pid != 0 ]]; then dockerd_mnt=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null || true); fi
+  if [[ -n $host_mnt && $dockerd_mnt == "$host_mnt" ]]; then
+    pass 'dockerd shares the host mount namespace (containerd sees the root filesystems it mounts)'
+  else
+    fail "dockerd mount namespace '${dockerd_mnt:-unknown}' differs from the host's '${host_mnt:-unknown}': containers will not start"
+  fi
 
   run ip netns exec "$NS" ip -4 -o addr show docker0
   show "$OUT"
@@ -114,6 +123,18 @@ check_namespace() {
 
   run docker network inspect bridge --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
   if [[ $OUT == 172.31.0.0/24 ]]; then pass 'default bridge subnet is 172.31.0.0/24'; else fail "default bridge subnet is '$OUT'"; fi
+}
+
+check_container() {
+  section 'Containers'
+  # Absolute path: no $PATH search, so a failure means the root filesystem or runtime is broken.
+  run timeout 180 docker run --rm "$TEST_IMAGE" /bin/busybox echo ok
+  if ((RC == 0)) && [[ $(tail -n 1 <<<"$OUT") == ok ]]; then
+    pass 'a container starts and runs an executable by absolute path'
+  else
+    show "$OUT"
+    fail 'a container cannot start or run its executable'
+  fi
 }
 
 check_connectivity() {
@@ -126,12 +147,12 @@ check_connectivity() {
   if ((RC == 0)); then pass 'namespace resolves github.com'; else fail 'namespace cannot resolve github.com'; fi
   show "$OUT"
 
-  run timeout 180 docker run --rm "$DNS_TEST_IMAGE" nslookup github.com
+  run timeout 180 docker run --rm "$TEST_IMAGE" nslookup github.com
   show "$OUT"
   if ((RC == 0)) && [[ $OUT == *'Name:'* ]]; then
     pass 'container resolves github.com'
-  elif [[ $OUT == *'executable file not found'* ]]; then
-    fail 'container DNS not tested: the test image lacks nslookup (a problem with this check, not with DNS)'
+  elif [[ $OUT == *'OCI runtime'* || $OUT == *'executable file not found'* ]]; then
+    fail 'container DNS not tested: the container did not start (see the Containers check)'
   else
     fail 'container cannot resolve github.com (if the namespace can, add "dns" to host/docker/daemon.json)'
   fi
@@ -202,6 +223,7 @@ main() {
   check_installed_files
   check_docker_pins
   check_namespace
+  check_container
   check_connectivity
   check_shared_namespace_footprint
   diagnostics

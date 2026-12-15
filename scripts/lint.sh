@@ -53,6 +53,7 @@ lint_units() {
   install -D -m 644 host/systemd/docker.service.d/netns.conf \
     "$STAGE/etc/systemd/system/docker.service.d/netns.conf"
   install -D -m 755 /dev/null "$STAGE/usr/bin/dockerd"
+  install -D -m 755 /dev/null "$STAGE/usr/bin/nsenter"
   # Empty stand-ins for the targets that default dependencies and [Install] sections name.
   local target
   for target in sysinit basic shutdown multi-user network network-online; do
