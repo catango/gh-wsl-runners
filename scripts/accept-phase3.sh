@@ -318,7 +318,8 @@ scenario_4b() {
   if ((conc == 3)); then pass 'at most and at least 3 jobs ran at the same time'; else fail "highest number of jobs running at the same time: $conc, expected 3"; fi
 
   local hosts
-  hosts=$(gh_user run view "$id" --repo "$SMOKE" --log 2>/dev/null | grep -oE 'job [0-9]+ on [^ ]+ \([^)]*\)' | sort -u) || hosts=
+  # The log also echoes the workflow's command line ("job N on $HOSTNAME ..."): the host class has no $.
+  hosts=$(gh_user run view "$id" --repo "$SMOKE" --log 2>/dev/null | grep -oE 'job [0-9]+ on [A-Za-z0-9.-]+ \([^)]*\)' | sort -u) || hosts=
   printf '       %s\n' 'identify step of each job (job, container host name, runner):'
   indent <<<"$hosts"
   if (($(awk '{ print $4 }' <<<"$hosts" | sort -u | grep -c .) == total)); then
