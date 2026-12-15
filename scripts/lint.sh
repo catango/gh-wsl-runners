@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lint entry point, used locally and by .github/workflows/lint.yml.
-# Usage: scripts/lint.sh [all|shell|json|units|actions|docker]   (default: all)
+# Usage: scripts/lint.sh [all|shell|json|units|actions|docker|test]   (default: all)
 # Tools: shellcheck, jq, systemd-analyze, actionlint, hadolint (install locally with `mise install`).
 set -euo pipefail
 
@@ -68,6 +68,11 @@ lint_units() {
     /etc/systemd/system/docker.service
 }
 
+# Unit tests of the slot scripts (stubbed curl and docker; no network, no Docker).
+lint_test() {
+  scripts/test-slots.sh
+}
+
 lint_docker() {
   need hadolint
   local files=()
@@ -100,6 +105,7 @@ case "${1:-all}" in
   json) lint_json ;;
   units) lint_units ;;
   docker) lint_docker ;;
+  test) lint_test ;;
   actions)
     lint_actions
     lint_policy
@@ -109,11 +115,12 @@ case "${1:-all}" in
     lint_json
     lint_units
     lint_docker
+    lint_test
     lint_actions
     lint_policy
     ;;
   *)
-    echo "usage: $0 [all|shell|json|units|actions|docker]" >&2
+    echo "usage: $0 [all|shell|json|units|actions|docker|test]" >&2
     exit 2
     ;;
 esac
