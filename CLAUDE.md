@@ -119,6 +119,7 @@ Slot count and limits come from config, not code.
 | `install.sh` | Phase 1 drafted (netns, Docker); later phases extend | Idempotent deploy into `gh-runners` |
 | `.github/workflows/lint.yml` | drafted | shellcheck, actionlint, JSON, unit and policy checks on hosted runners (hadolint joins in Phase 2) |
 | `scripts/lint.sh`, `scripts/install-lint-tools.sh` | drafted | Lint entry point (local and CI) and pinned, checksum-verified CI tool installer |
+| `scripts/check-phase1.sh` | drafted | Host-side Phase 1 acceptance checks and diagnostics report (run as root in `gh-runners`) |
 | `.github/workflows/runner-image-build.yml` | **to implement** | Weekly + on-change image build and publish |
 
 ## Implementation phases
@@ -246,3 +247,6 @@ every 15 s per slot with conditional requests (ETag). The private guard still ru
 - Versions in `scripts/install-lint-tools.sh` (CI) and `.mise.toml` (local) must stay in step.
 - Deploy (human, inside `gh-runners`): `git pull && sudo ./install.sh`. Docker Engine is pinned in
   `install.sh` and held with `apt-mark hold`; change the pins there to upgrade.
+- Phase 1 acceptance (human, inside `gh-runners`, after `install.sh`): `sudo scripts/check-phase1.sh`.
+  Read-only; prints PASS/FAIL with evidence plus diagnostics, saves the report under `/tmp` and
+  prints its path. Paste the output back. The other-distro isolation check stays manual.
