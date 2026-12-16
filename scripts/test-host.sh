@@ -194,6 +194,84 @@ CHANGED=1 run cm
 check 'a changed unit restarts the running mirror and reloads systemd' bash -c "$(declare -f mirror_restarted); LOG='$LOG'; mirror_restarted && grep -qx daemon-reload '$LOG/systemctl.calls'"
 unset CHANGED
 
+# --- install.sh install_proxy_ca_files and configure_proxy_ca ----------------------------------
+echo 'install.sh (install_proxy_allowlist, configure_proxy_ca, with stub systemctl)'
+PROXY_REF=ghcr.io/o/runner-proxy:2026.12.16@sha256:$(printf '%064d' 9)
+cat >"$STUBS/ca-script" <<'EOF2'
+#!/usr/bin/env bash
+printf 'ca-script %s\n' "$*" >>"$STUB_LOG/ca.calls"
+exit "${CA_SCRIPT_RC:-0}"
+EOF2
+chmod +x "$STUBS/ca-script"
+# pc: configure_proxy_ca with PROXY_CA_SCRIPT and PROXY_CA_BASE pointing into the test directory
+pc() { ( . "$ROOT/install.sh"; RUNNERS_ENV=$T/runners.env PROXY_CA_UNIT_CHANGED=${CHANGED:-0} PROXY_CA_BASE=$T/proxy-ca PROXY_CA_SCRIPT=$STUBS/ca-script; configure_proxy_ca ); }
+ca_timer_enabled() { grep -qx 'enable runners-proxy-ca.timer' "$LOG/systemctl.calls" 2>/dev/null; }
+rm -rf "$T/proxy-ca"
+reset; rm -f "$T/runners.env"
+run pc
+check 'without runners.env no CA is issued and no timer enabled' bash -c "[[ $rc == 0 && ! -e '$LOG/ca.calls' && ! -e '$LOG/systemctl.calls' ]]"
+reset; mconf GITHUB_OWNER=o
+run pc
+check 'PROXY_IMAGE unset: no CA, no timer' bash -c "[[ $rc == 0 && ! -e '$LOG/ca.calls' ]] && ! grep -q 'proxy-ca' '$LOG/systemctl.calls' 2>/dev/null"
+reset; mconf "PROXY_IMAGE=ghcr.io/o/runner-proxy:2026.12.16"
+run pc
+check 'an unpinned PROXY_IMAGE: no CA, and it says why' bash -c "[[ ! -e '$LOG/ca.calls' ]]" 
+check 'with the reason in the output' out_has 'pinned'
+reset; mconf "PROXY_IMAGE=$PROXY_REF"
+run pc
+check 'a pinned PROXY_IMAGE enables and starts the timer' bash -c "$(declare -f ca_timer_enabled); LOG='$LOG'; ca_timer_enabled && grep -qx 'start runners-proxy-ca.timer' '$LOG/systemctl.calls'"
+check 'and issues the first CA through the script' bash -c "grep -qx 'ca-script auto' '$LOG/ca.calls'"
+reset; mconf "PROXY_IMAGE=\"$PROXY_REF\""
+run pc
+check 'quotes around the value are accepted' bash -c "grep -qx 'ca-script auto' '$LOG/ca.calls'"
+reset; mconf "PROXY_IMAGE=$PROXY_REF"; mkdir -p "$T/proxy-ca/gen/x"; ln -s gen/x "$T/proxy-ca/active"
+run pc
+check 'with an active CA a deploy does not touch the rotation' bash -c "[[ $rc == 0 && ! -e '$LOG/ca.calls' ]]"
+rm -rf "$T/proxy-ca"
+reset; mconf "PROXY_IMAGE=$PROXY_REF"
+CA_SCRIPT_RC=1 run pc
+check 'a failing first issue does not stop the deploy' bash -c "[[ $rc == 0 ]]"
+check 'and the output tells what to run' out_has 'first CA issue failed'
+reset; mconf "PROXY_IMAGE=$PROXY_REF"
+CHANGED=1 run pc
+check 'a changed unit is picked up with a daemon-reload' bash -c "grep -qx daemon-reload '$LOG/systemctl.calls'"
+unset CHANGED
+rm -rf "$T/proxy-ca"
+
+# install_proxy_allowlist: copied once, a local edit survives. The root-only install options are
+# stripped by a wrapper so the test runs without root.
+pa() {
+  (
+    . "$ROOT/install.sh"
+    install() {
+      local a=()
+      while (($#)); do
+        case $1 in
+          -o | -g) shift 2 ;;
+          *)
+            a+=("$1")
+            shift
+            ;;
+        esac
+      done
+      command install "${a[@]}"
+    }
+    REPO_DIR=$T/repo PROXY_ALLOWLIST=$T/etc/proxy/hosts.txt
+    install_proxy_allowlist
+  )
+}
+rm -rf "${T:?}/repo" "${T:?}/etc"
+mkdir -p "$T/repo/proxy/allowlist"
+printf 'nodejs.org\nregistry.npmjs.org\n' >"$T/repo/proxy/allowlist/hosts.txt"
+run pa
+check 'the allowlist is copied when there is none' bash -c "[[ $rc == 0 ]] && cmp -s '$T/repo/proxy/allowlist/hosts.txt' '$T/etc/proxy/hosts.txt' && [[ \$(stat -c %a '$T/etc/proxy/hosts.txt') == 644 ]]"
+run pa
+check 'a second run says nothing and changes nothing' bash -c "[[ $rc == 0 && -z \"\$(printf %s '$out')\" ]]"
+printf 'nodejs.org\nlocal.example.org\n' >"$T/etc/proxy/hosts.txt"
+run pa
+check 'a local allowlist is never overwritten' bash -c "grep -qx local.example.org '$T/etc/proxy/hosts.txt'"
+check 'but the difference is announced' out_has 'differs from proxy/allowlist/hosts.txt'
+
 # --- host/bootstrap-distro.sh (config files, systemd wait, deploy) ------------------------------
 echo 'host/bootstrap-distro.sh (install-env, install-key, wait-systemd, deploy)'
 BOOT=$ROOT/host/bootstrap-distro.sh

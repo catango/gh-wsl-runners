@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check of the caching proxy CA
+
+[Timer]
+OnCalendar=daily
+# The distro is not always running: catch up at the next start instead of skipping the day.
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target
