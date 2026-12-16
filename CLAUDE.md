@@ -131,7 +131,7 @@ Slot count and limits come from config, not code.
 | `slots/lib/repo-guard.sh` | done: unit-tested with stubs; ran on the host, but its `private` check only in the unit tests (see Phase 3 status) | Fail unless the slot's repo is private and the App can access it |
 | `slots/lib/jitconfig.sh` | done: unit-tested with stubs, ran on the host (2026-12-15) | Token → repo-level JIT config |
 | `slots/lib/slot-run.sh` | done: unit-tested with stubs, ran on the host (2026-12-15); proxy wiring (step 4) drafted, tested with stubs, not run on a host | Guard, get JIT, `exec docker run` (plus the proxy arguments from `proxy.sh`) |
-| `slots/lib/proxy.sh` | drafted, unit-tested with stubs (`scripts/test-slots.sh`), not run on a host | Library sourced by `slot-run.sh` and `scripts/accept-phase7.sh`: proxied or degraded mode (flag, address, image label, trust certificates, probe from inside the `runners` namespace) and the `docker run` arguments; never fails the caller |
+| `slots/lib/proxy.sh` | done: unit-tested with stubs (`scripts/test-slots.sh`), ran on the host (2026-12-16, `accept-phase7.sh proxied` and `degraded`) | Library sourced by `slot-run.sh` and `scripts/accept-phase7.sh`: proxied or degraded mode (flag, address, image label, trust certificates, probe from inside the `runners` namespace) and the `docker run` arguments; never fails the caller |
 | `slots/lib/slot-cleanup.sh` | done: unit-tested with stubs, ran on the host (2026-12-15) | Delete the slot's runner registration on stop |
 | `slots/lib/common.sh` | drafted, unit-tested | Shared helpers: API calls (Authorization on stdin, no redirects), exit-code classes (0 / 1 transient / 78 config), backoff |
 | `scripts/test-slots.sh` | drafted | Tests of `slots/lib/*.sh` with stub `curl` and `docker` (part of `scripts/lint.sh`, runs in CI) |
@@ -154,17 +154,17 @@ Slot count and limits come from config, not code.
 | `scripts/test-image-jit.sh`, `docs/runner-image.md` | drafted | Manual image tests: inner dockerd smoke test and an end-to-end run with a JIT config from your own `gh` login |
 | `README.md`, `SECURITY.md`, `.mise.toml`, `.gitattributes` | done | Entry page and doc links, vulnerability reporting, pinned lint tools (keep in step with `scripts/install-lint-tools.sh`), CRLF rule for `*.cmd` |
 | `docs/design/caching-proxy.md` | approved design | Phase 7 design; this file's Phase 7 section summarises it |
-| `scripts/test-proxy.sh` | drafted | Tests of the proxy entrypoint (stub `squid`), the StoreID helper and `ca-rotate.sh` (real `openssl`, including name-constraint violations and the stage/activate/clean-up cycle); later the proxy-service tests; part of `scripts/lint.sh` |
+| `scripts/test-proxy.sh` | drafted | Tests of the proxy entrypoint (stub `squid`), the StoreID helper, `proxy-stats.sh` and `ca-rotate.sh` (real `openssl`, including name-constraint violations and the stage/activate/clean-up cycle); later the proxy-service tests; part of `scripts/lint.sh` |
 | `.github/workflows/proxy-image-check.yml`, `.github/workflows/proxy-image-build.yml` | done: ran on GitHub (PR check passed; `proxy-image-build` published and attested the image, 2026-12-16) | PR build-only check of the proxy image (throwaway CA, `entrypoint.sh check`, smoke test) and the publishing workflow (push to `main` on `proxy/**`, weekly, manual; same permissions, smoke test of the pushed digest and attestation as `runner-image-build.yml`) |
 | `scripts/smoke-proxy-image.sh` | done: ran locally against a locally built image (2026-12-16, Squid 7.7) | Proxy image smoke test shared by both workflows: throwaway CA issued by the real `ca-rotate.sh` (name-constrained), a leaf verified for every allowlisted host, hardened start on empty volumes, decrypt vs tunnel, miss then hit, no caching with `Authorization` (negative control run), refused ports |
-| `scripts/check-phase7.sh <part>`, `scripts/accept-phase7.sh <scenario>` | `image` and `ca` done: passed on the real host (2026-12-16; 11 of 11 and 28 of 28); `service` passed on the host (2026-12-16, after fixing its mount check); `slots` and the scenarios `proxied` and `degraded` (step 4) drafted, not run on a host; the rest planned | Per step: read-only PASS/FAIL report with evidence (parts `image`, `ca`, `service`, `slots`, `stats`, `all`) and the scenarios that change state (proxied, degraded, cache, mise, rotation; `accept-phase7.sh` only has the first two so far); both save a secret-free report under `/tmp` |
+| `scripts/check-phase7.sh <part>`, `scripts/accept-phase7.sh <scenario>` | `image`, `ca`, `service` and `slots` passed on the real host (2026-12-16; 11 of 11, 28 of 28, 41 of 41, 10 of 10); `proxied` and `degraded` passed on the host (14 of 14 each); `stats`, `all` and the scenarios `cache`, `mise` and `rotation` (step 5) drafted: dry-run with stub tools, `rotation`'s flow rehearsed locally, not run on a host | Per step: read-only PASS/FAIL report with evidence (parts `image`, `ca`, `service`, `slots`, `stats`, `all`) and the scenarios that change state (`proxied`, `degraded`, `cache` (the same download twice: miss then hit, the internet traffic into the `runners` namespace drops), `mise` (a pinned, checksum-verified mise release installs Node and a JDK through the proxy), `rotation` (a rehearsal of the staged CA rotation on a throwaway second proxy and CA under a running client)); both save a secret-free report under `/tmp` |
 | `proxy/squid.conf.template`, `proxy/allowlist/hosts.txt` | reviewed; run in the smoke test (Squid 7.7), not on a host | Squid config (selective client-first bump decided at step 1 from the `CONNECT` host, so leaf certificates name only the requested host and satisfy the CA's name constraints; cache rules, no caching with `Authorization`, pinger off) and the allowlist that drives both the bump/cache ACLs and the CA name constraints |
 | `proxy/Dockerfile`, `proxy/entrypoint.sh` | done: built, smoke-tested, published and pulled on the host (`check-phase7.sh image`, 2026-12-16); not yet run as a service | Proxy image: `ubuntu:26.04` by digest, `squid-openssl`, runs as `proxy`; entrypoint renders the template, initialises ssl_db and cache dir |
 | `proxy/sslcrtd-leaf.sh` (installed as `sslcrtd-leaf`; tests in `scripts/test-proxy.sh`) | done: unit-tested with real `openssl` (mutation-checked), run in the smoke test and with Python 3.14 clients, and on the host (`check-phase7.sh service` 41 of 41, 2026-12-16) | Squid certificate helper: mints leaf certificates with key identifiers, `serverAuth` and the host as only name; only for exact allowlist hosts; every leaf must pass `openssl verify -x509_strict` against the signing CA before it is returned |
 | `proxy/storeid-github-assets.sh` (installed as `storeid-github-assets`; tests in `scripts/test-proxy.sh`, part of `scripts/lint.sh`) | drafted, unit-tested; URL shapes not yet seen on the real host | StoreID helper: query-less cache key for GitHub release-asset URLs only, `ERR` for everything else |
 | `proxy/ca-rotate.sh` (installed as `runners-proxy-ca.sh`), `host/systemd/runners-proxy-ca.{service,timer}` | drafted, unit-tested with real `openssl` and stub `docker`/`systemctl` (`scripts/test-proxy.sh`, `install.sh` parts in `scripts/test-host.sh`); not yet run on a host | Name-constrained CA generation and staged rotation (stage, activate, clean up); `install.sh` issues the first CA once `PROXY_IMAGE` is pinned and enables the daily timer |
-| `host/runners-proxy.sh` (installed as `runners-proxy.sh`), `host/systemd/runners-proxy.service` | done: unit-tested with stub `docker` (`scripts/test-host.sh`, `install.sh` `configure_proxy`); runs on the host, `check-phase7.sh service` 39 of 41 on 2026-12-16 (the 2 failures were a bug in the check, fixed) | Runs the hardened proxy container on the runner daemon (refuses with exit 78 an unpinned `PROXY_IMAGE`, a `PROXY_ADDR` outside `172.31.0.x`, a bad cache size, no active CA or an `ca.key` that others can read) |
-| `proxy/proxy-stats.sh`, `docs/proxy.md` | planned | Hit ratio and bytes per host from the journal; setup, acceptance, operations, residual risks and lockfile advice for the private repos |
+| `host/runners-proxy.sh` (installed as `runners-proxy.sh`), `host/systemd/runners-proxy.service` | done: unit-tested with stub `docker` (`scripts/test-host.sh`, `install.sh` `configure_proxy`); runs on the host, `check-phase7.sh service` 39 of 41 on 2026-12-16 (the 2 failures were a bug in the check, fixed) | Runs the hardened proxy container on the runner daemon (refuses with exit 78 an unpinned `PROXY_IMAGE`, a `PROXY_ADDR` outside `172.31.0.x`, a bad cache size, no active CA or an `ca.key` that others can read); optional `PROXY_CONTAINER_NAME`, `PROXY_CACHE_VOLUME` and `PROXY_SSLDB_VOLUME` (validated names) exist only for the rotation rehearsal of `accept-phase7.sh` |
+| `proxy/proxy-stats.sh` (tests in `scripts/test-proxy.sh`), `docs/proxy.md` | drafted, unit-tested with log lines from a real Squid 7.7 run (`scripts/test-proxy.sh`, mutation-checked); not run on a host | Hit ratio, bytes and requests per host from the journal (host names only, tunnelled hosts only with `--tunnelled`); setup, acceptance, operations, residual risks and lockfile advice for the private repos |
 
 ## Implementation phases
 
@@ -389,7 +389,7 @@ Components:
   header (see the decisions table).
 - **Observability:** `proxy/proxy-stats.sh` summarises the access log from the journal for a time
   window: requests, hit ratio (`TCP_HIT`, `TCP_MEM_HIT`, `TCP_REFRESH_UNMODIFIED` vs `TCP_MISS`) and
-  bytes per host.
+  bytes per host (host names only, never paths or query strings).
 - **CI:** `lint.yml` also covers `proxy/` (shellcheck, hadolint, StoreID helper tests; done).
   `proxy-image-check.yml` builds the image and runs `entrypoint.sh check` (`squid -k parse` on the
   rendered template) with a throwaway CA generated by `openssl` in the job; it also confirms that
@@ -413,7 +413,8 @@ Acceptance (human, on the real host):
    the allowlist; a test leaf for `github.com` signed by the CA fails `openssl verify` with a
    name-constraint violation.
 4. Running the same workflow twice: the second run shows hits for artifact downloads in
-   `proxy-stats.sh`, and the job's `rx_bytes` drops accordingly.
+   `proxy-stats.sh`, and the bytes entering the `runners` namespace from the internet drop accordingly
+   (the job itself receives the same bytes from a hit or a miss).
 5. `MISE_LOG_HTTP=1 mise install` works through the proxy; Node, pip, cargo and mise's own JDK
    downloads from allowlisted hosts succeed with the local CA (Maven and Gradle do not use the proxy).
 6. Stopping `runners-proxy`: the next jobs start in degraded mode, succeed, and log a warning.
@@ -445,13 +446,15 @@ step 4 then showed that Python 3.13+ rejects Squid's leaf certificates (no Autho
 fixed by our own certificate helper `proxy/sslcrtd-leaf.sh` (design amendment 12), which needs yet
 another new proxy image and a re-pin of `PROXY_IMAGE` (done on the host, 2026-12-16: `check-phase7.sh
 service` 41 of 41, with strict verification required for all 8 decrypted hosts). It also requires
-strict verification. Plan, one
+strict verification. Step 4 (slot wiring, runner image trust handling) is done: merged (PR 28), the runner
+image was re-pinned on the host, `check-phase7.sh slots` passed 10 of 10 and `accept-phase7.sh proxied` and
+`degraded` 14 of 14 each (2026-12-16); `PROXY_ENABLED=true` has been on since, so real jobs use the proxy. Plan, one
 reviewable step each, with its check script: (0) docs and design fixes, done; (1) proxy image CI and
 publishing, plus the `Authorization` cache rule, done; (2) CA tooling and its timer, done; (3)
 `runners-proxy.service`, `install.sh` and config, done; (4) slot wiring (`slots/lib/proxy.sh`), runner
-image entrypoint and label, written and tested locally (`check-phase7.sh slots`, `accept-phase7.sh
-proxied|degraded`), not yet run on a host; (5) `proxy-stats.sh`, the remaining scenarios,
-`docs/proxy.md`, README link.
+image entrypoint and label, done; (5) `proxy-stats.sh`, `check-phase7.sh stats`, the scenarios `cache`, `mise`
+and `rotation`, `docs/proxy.md` and the README link: written and tested locally, not yet run on a host
+(design amendment 14).
 
 ## Conventions
 
@@ -530,6 +533,8 @@ proxied|degraded`), not yet run on a host; (5) `proxy-stats.sh`, the remaining s
   Step 3 (`install.sh` starts `runners-proxy.service`): `sudo scripts/check-phase7.sh service`.
   Step 4 (new runner image pinned in `RUNNER_IMAGE`, `install.sh`): `sudo scripts/check-phase7.sh slots`, then with
   `PROXY_ENABLED=true` `sudo scripts/accept-phase7.sh proxied` and `sudo scripts/accept-phase7.sh degraded`.
+  Step 5: `sudo scripts/check-phase7.sh stats` (after jobs ran through the proxy; `sudo proxy/proxy-stats.sh` for the
+  report), `sudo scripts/accept-phase7.sh cache`, `mise` (several minutes) and `rotation`; details in `docs/proxy.md`.
   Local runner image test: `docker build -t runner-test:dev image && scripts/smoke-image.sh runner-test:dev`.
   Local proxy image test in the dev distro (rootless Docker): `docker build -t runner-proxy:dev proxy &&
   scripts/smoke-proxy-image.sh runner-proxy:dev` (needs internet; not part of `scripts/lint.sh`).

@@ -18,6 +18,11 @@
 #                   image label gh-runners.proxy-trust=1, installed slot-run.sh / proxy.sh and the unit
 #                   ordering, how each running slot container is wired (proxied or uncached) and how many
 #                   slot starts fell back to degraded mode in the last 24 h. Prints no container environment.
+#   stats [WINDOW]  the access log in the journal, summarised by proxy/proxy-stats.sh (requests, hit ratio,
+#                   bytes, per host; WINDOW is a journalctl time, default "24 hours ago"): the log parses, 5xx
+#                   answers stay rare, nothing for the GitHub control plane, Actions storage or ghcr.io went
+#                   through the proxy, the cache directory is within PROXY_CACHE_MB. Needs traffic: run it
+#                   after jobs have used the proxy. Prints host names of decrypted requests, never paths.
 #   all             every part that exists so far
 #
 # Prints PASS/FAIL per check with evidence, then diagnostics, and saves the report to a file so it
@@ -31,7 +36,7 @@ PART=${1:-}
 ARG=${2:-}
 REPORT=${REPORT:-/tmp/gh-runners-phase7-${PART:-none}-$(date +%Y%m%d-%H%M%S).txt}
 RUNNERS_ENV=${RUNNERS_ENV:-/etc/gh-runners/runners.env}
-PARTS=(image ca service slots)
+PARTS=(image ca service slots stats)
 
 PASS=0
 FAIL=0
@@ -796,6 +801,67 @@ check_slots() {
   slots_runtime
 }
 
+# --- part: stats -------------------------------------------------------------------------------
+# Read-only: summarises the access log in the journal (proxy/proxy-stats.sh) and checks what it
+# says about the whole deployment. Prints host names of decrypted requests only, never paths.
+check_stats() {
+  local window=${ARG:-24 hours ago} stats kv n_keys offenders cache_mb used_mb limit_mb
+  local requests hits bytes_hit errors tunnelled intercepted
+  stats=$REPO_DIR/proxy/proxy-stats.sh
+  section "Proxy statistics (journal of $SERVICE_UNIT since \"$window\")"
+  if [[ ! -x $stats ]]; then
+    fail "$stats is missing or not executable"
+    return
+  fi
+  if ! kv=$("$stats" --since "$window" --kv 2>&1); then
+    fail "proxy-stats.sh failed: $(head -n 3 <<<"$kv" | tr '\n' ' ')"
+    return
+  fi
+  n_keys=$(grep -cE '^[a-z_]+=[0-9]+$' <<<"$kv" || true)
+  kvget() { grep -m1 "^$1=" <<<"$kv" | cut -d= -f2; }
+  requests=$(kvget requests) hits=$(kvget hits) bytes_hit=$(kvget bytes_hit) errors=$(kvget errors)
+  tunnelled=$(kvget tunnelled) intercepted=$(kvget intercepted)
+  if ((n_keys == 11)); then pass 'proxy-stats.sh runs and prints all its counters'; else fail "proxy-stats.sh printed $n_keys of 11 counters"; fi
+  show "$("$stats" --since "$window" --top 10 2>&1)"
+
+  if ((requests + tunnelled + intercepted == 0)); then
+    fail "no access log line in the window: the proxy saw no traffic (is PROXY_ENABLED=true, did a job run since the slots restarted? see 'check-phase7.sh slots')"
+    return
+  fi
+  pass "the access log is in the journal and parses: $requests request(s), $tunnelled tunnelled and $intercepted intercepted connection(s)"
+
+  if ((hits > 0)); then
+    pass "the cache has served $hits request(s), $bytes_hit bytes in total"
+  else
+    note 'no cache hit in this window yet: run the same workflow twice (or sudo scripts/accept-phase7.sh cache)'
+  fi
+
+  if ((errors == 0)); then
+    pass 'no 5xx answer in the window'
+  elif ((errors * 10 <= requests)); then
+    note "$errors of $requests request(s) got a 5xx answer (upstream trouble is normal at this level)"
+  else
+    fail "$errors of $requests request(s) got a 5xx answer: look at the proxy log (journalctl -u $SERVICE_UNIT) for the cause"
+  fi
+
+  # Acceptance 2 for all jobs, not just one probe: traffic that must bypass the proxy never reached it.
+  offenders=$("$stats" --since "$window" --tunnelled --top 100000 2>/dev/null |
+    awk '/^  / && $1 ~ /(^|\.)github\.com$|^ghcr\.io$|\.actions\.githubusercontent\.com$|\.blob\.core\.windows\.net$|^pkg-containers\.githubusercontent\.com$/ { print $1 }' | sort -u | head -n 10 | tr '\n' ' ')
+  if [[ -z $offenders ]]; then pass 'no request to the GitHub control plane, Actions storage or ghcr.io went through the proxy (they bypass it)'; else
+    fail "traffic that must bypass the proxy reached it: $offenders(check PROXY_NO_PROXY and the job's own proxy settings)"
+  fi
+
+  cache_mb=$(setting PROXY_CACHE_MB)
+  [[ $cache_mb =~ ^[0-9]+$ ]] || cache_mb=40000
+  if used_mb=$(docker exec "$SERVICE_CONTAINER" du -sm /var/spool/squid 2>/dev/null | awk '{ print $1 }') && [[ $used_mb =~ ^[0-9]+$ ]]; then
+    limit_mb=$((cache_mb + cache_mb / 10 + 100))
+    note "cache directory: $used_mb MB used of PROXY_CACHE_MB=$cache_mb"
+    if ((used_mb <= limit_mb)); then pass 'the cache directory is within its size limit'; else fail "the cache directory ($used_mb MB) is over PROXY_CACHE_MB ($cache_mb MB)"; fi
+  else
+    note "the cache directory size could not be read (is $SERVICE_CONTAINER running? see 'check-phase7.sh service')"
+  fi
+}
+
 diagnostics() {
   section 'Diagnostics'
   local host
@@ -829,11 +895,13 @@ main() {
     ca) check_ca ;;
     service) check_service ;;
     slots) check_slots ;;
+    stats) check_stats ;;
     all)
       check_image
       check_ca
       check_service
       check_slots
+      check_stats
       ;;
   esac
   diagnostics
@@ -844,13 +912,14 @@ main() {
 }
 
 case $PART in
-  image | ca | service | slots | all) ;;
+  image | ca | service | slots | stats | all) ;;
   *) usage ;;
 esac
 tools=(openssl)
 # Docker is only needed by the parts that run or inspect containers.
 [[ $PART == ca ]] || tools+=(docker)
 [[ $PART != service && $PART != all ]] || tools+=(nsenter curl ss)
+[[ $PART != stats && $PART != all ]] || tools+=(journalctl)
 for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "error: $tool not found" >&2

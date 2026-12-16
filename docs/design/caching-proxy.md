@@ -64,6 +64,19 @@ tracks progress). Reviewed drafts: `proxy/squid.conf.template`, `proxy/allowlist
     container and carries on: degraded mode also inside the container. The inner `dockerd` is started
     without any proxy or CA variable. `gh-runner@.service` is ordered `After=runners-proxy.service` (it
     does not require it).
+14. Observability and the last acceptance scenarios (step 5). `proxy/proxy-stats.sh` reads the access
+    log (Squid's native format, which the container writes to its standard output and
+    `runners-proxy.service` forwards to the journal) and prints host names only, never a path or query
+    string; tunnelled hosts only with `--tunnelled`, because they can name private services. Acceptance
+    check 4 originally said the job's `rx_bytes` drops: that cannot be, the job receives the same bytes
+    from a hit or a miss. The scenario `accept-phase7.sh cache` therefore compares the bytes that enter
+    the `runners` namespace from the internet (`/proc/net/dev` of `veth-rn` read inside the namespace)
+    with the file size, and takes the access log's verdict as the hard assertion. Check 9 (rotation) is a
+    rehearsal on a throwaway second proxy (its own container name, volumes, port 3129, CA directory), so
+    the live CA is never rotated just to test: `host/runners-proxy.sh` takes optional container and
+    volume names for that, `ca-rotate.sh` runs on a temporary base with no systemd unit, and `activate
+    --force` stands in for the 24 hours. The `mise` scenario brings its own pinned, checksum-verified
+    mise release because the runner image has no mise.
 
 ## Goal
 
@@ -217,6 +230,7 @@ PROXY_CACHE_MB=40000
 PROXY_NO_PROXY=github.com,.github.com,api.github.com,.actions.githubusercontent.com,.blob.core.windows.net,ghcr.io,pkg-containers.githubusercontent.com,localhost,127.0.0.1,172.31.0.1
 ```
 
+
 ### Observability
 
 `proxy/proxy-stats.sh`: summarise the proxy's access log from the journal for a time window —
@@ -270,7 +284,8 @@ space is below cache size plus 20 %.
    lists exactly the allowlist; a test leaf for `github.com` signed by the CA fails
    `openssl verify` with a name-constraint violation.
 4. Running the same workflow twice: the second run shows hits for artifact downloads in
-   `proxy-stats.sh`, and the job's `rx_bytes` drops accordingly.
+   `proxy-stats.sh`, and the bytes entering the `runners` namespace from the internet drop accordingly
+   (amendment 14).
 5. `MISE_LOG_HTTP=1 mise install` works through the proxy; Node, pip, cargo and mise's own JDK
    downloads from allowlisted hosts succeed with the local CA (Maven and Gradle do not use the proxy).
 6. Stopping `runners-proxy`: the next jobs start in degraded mode, succeed, and log a warning.
