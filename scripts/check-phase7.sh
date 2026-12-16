@@ -499,7 +499,7 @@ service_hardening() {
   v=$(inspect_field '{{json .HostConfig.Tmpfs}}')
   if grep -q '/run/squid' <<<"$v"; then pass 'a tmpfs on /run/squid'; else fail "Tmpfs=$v"; fi
 
-  mounts=$(inspect_field '{{range .Mounts}}{{.Type}} {{.Name}} {{.Source}} {{.Destination}} {{.RW}}{{"\n"}}{{end}}')
+  mounts=$(inspect_field '{{range .Mounts}}{{.Type}} {{if .Name}}{{.Name}}{{else}}-{{end}} {{.Source}} {{.Destination}} {{.RW}}{{"\n"}}{{end}}')
   nmounts=$(grep -c . <<<"$mounts" || true)
   note "mounts (type, volume name, destination, writable):"
   show "$(awk '{ print $1, ($2 == "" ? "-" : $2), $4, $5 }' <<<"$mounts")"
