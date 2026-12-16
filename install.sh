@@ -4,7 +4,7 @@
 #
 # Scope so far: network namespace, Docker Engine, runner daemon config (Phase 1); slot scripts,
 # the gh-runner@.service template and enabling slots 1..SLOT_COUNT (Phase 3); the registry mirror
-# and the weekly prune timer (Phase 4).
+# and the weekly prune timer (Phase 4); the proxy CA tooling and its timer (Phase 7, step 2).
 set -euo pipefail
 
 # --- Pins -------------------------------------------------------------------
@@ -26,6 +26,10 @@ BASE_PACKAGES=(ca-certificates curl gnupg iproute2 iptables jq openssl util-linu
 CONFIG_DIR=/etc/gh-runners
 RUNNERS_ENV=$CONFIG_DIR/runners.env
 SLOT_LIB_DIR=/usr/local/lib/gh-runners
+# Proxy CA tooling (Phase 7).
+PROXY_ALLOWLIST=$CONFIG_DIR/proxy/hosts.txt
+PROXY_CA_BASE=$CONFIG_DIR/proxy-ca
+PROXY_CA_SCRIPT=/usr/local/sbin/runners-proxy-ca.sh
 # Slots are only started when all of these are set (values are not validated beyond the image pin
 # and the key file: the slot scripts do that and refuse loudly).
 SLOT_REQUIRED_SETTINGS=(GITHUB_OWNER GITHUB_REPO GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID
@@ -340,6 +344,58 @@ configure_mirror() {
   fi
 }
 
+# The allowlist is copied once; after that the local file is the one in use (a local edit survives).
+install_proxy_allowlist() {
+  install -d -o root -g root -m 0755 "$(dirname "$PROXY_ALLOWLIST")"
+  if [[ ! -f $PROXY_ALLOWLIST ]]; then
+    install -o root -g root -m 0644 "$REPO_DIR/proxy/allowlist/hosts.txt" "$PROXY_ALLOWLIST"
+    log "installed $PROXY_ALLOWLIST (the hosts the proxy decrypts and caches; see docs/proxy.md)"
+  elif ! cmp -s "$REPO_DIR/proxy/allowlist/hosts.txt" "$PROXY_ALLOWLIST"; then
+    log "note: $PROXY_ALLOWLIST differs from proxy/allowlist/hosts.txt in this checkout; the local file is used"
+  fi
+}
+
+# Proxy CA tooling (Phase 7). Own flag, like the mirror: a daemon-reload, never a dockerd restart.
+install_proxy_ca_files() {
+  PROXY_CA_UNIT_CHANGED=0
+  local pair src dest mode
+  for pair in \
+    'proxy/ca-rotate.sh /usr/local/sbin/runners-proxy-ca.sh 755' \
+    'host/systemd/runners-proxy-ca.service /etc/systemd/system/runners-proxy-ca.service 644' \
+    'host/systemd/runners-proxy-ca.timer /etc/systemd/system/runners-proxy-ca.timer 644'; do
+    read -r src dest mode <<<"$pair"
+    if sync_file "$REPO_DIR/$src" "$dest" "$mode"; then PROXY_CA_UNIT_CHANGED=1; fi
+  done
+  install_proxy_allowlist
+}
+
+# Enables the daily CA timer and issues the first CA, once PROXY_IMAGE is set and pinned: a host that
+# does not use the proxy gets no CA key. Later rotation steps are left to the timer, so a deploy never
+# activates a CA (which restarts the proxy). A failure here must not stop the rest of the deploy.
+configure_proxy_ca() {
+  ((PROXY_CA_UNIT_CHANGED == 0)) || systemctl daemon-reload
+  if [[ ! -f $RUNNERS_ENV ]]; then
+    log "no $RUNNERS_ENV yet: the proxy CA is not issued (see docs/proxy.md)"
+    return
+  fi
+  local image
+  image=$(env_value PROXY_IMAGE)
+  if [[ -z $image ]]; then
+    log 'PROXY_IMAGE is not set in runners.env: no proxy CA is issued'
+    return
+  fi
+  if [[ ! $image =~ @sha256:[0-9a-f]{64}$ ]]; then
+    log 'PROXY_IMAGE must be pinned: ...:<tag>@sha256:<digest>; no proxy CA is issued'
+    return
+  fi
+  systemctl enable runners-proxy-ca.timer >/dev/null 2>&1
+  systemctl start runners-proxy-ca.timer
+  if [[ ! -L $PROXY_CA_BASE/active ]]; then
+    log 'issuing the proxy CA'
+    "$PROXY_CA_SCRIPT" auto || log "warning: the first CA issue failed; see: sudo $PROXY_CA_SCRIPT status"
+  fi
+}
+
 main() {
   check_host
   TMP=$(mktemp -d)
@@ -349,6 +405,7 @@ main() {
   install_host_files
   install_slot_files
   install_mirror_files
+  install_proxy_ca_files
   start_netns
 
   # Remember whether dockerd was already running before the package install could start it.
@@ -359,9 +416,10 @@ main() {
   check_docker_unit
   start_docker "$was_active"
   configure_mirror
+  configure_proxy_ca
   configure_slots
 
-  log 'install complete (Phases 1, 3 and 4)'
+  log 'install complete (Phases 1, 3 and 4, Phase 7 CA tooling)'
   printf '    dockerd network namespace: %s\n' \
     "$(ip netns identify "$(systemctl show docker.service -p MainPID --value)" 2>/dev/null || echo 'unknown')"
   printf '    docker %s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 'unreachable')"

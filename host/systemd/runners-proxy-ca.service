@@ -1,0 +1,14 @@
+[Unit]
+Description=Advance the caching proxy CA rotation (issue, activate, clean up)
+# docker.service is the runner daemon: activating a new CA wipes the proxy's certificate volume.
+Wants=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+# One step per run. The allowlist is read from /etc/gh-runners/proxy/hosts.txt.
+ExecStart=/usr/local/sbin/runners-proxy-ca.sh auto
+Nice=10
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes

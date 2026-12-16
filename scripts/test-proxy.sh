@@ -2,6 +2,8 @@
 # Tests for the caching proxy (Phase 7): the StoreID helper and the proxy entrypoint. No Squid, no
 # Docker: the entrypoint runs in "check" mode with a stub `squid`. Part of scripts/lint.sh.
 # Run: scripts/test-proxy.sh
+# The CA tests evaluate single-quoted expressions in okif, so shellcheck cannot see the variables used.
+# shellcheck disable=SC2016,SC2034,SC2317
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -181,6 +183,297 @@ check 'a missing certificate volume fails with exit 1' bash -c "[[ $rc == 1 ]] &
 ep_reset
 ep CERTGEN_BIN=/bin/false
 check 'a failing security_file_certgen fails with exit 1' rc_is 1
+
+# --- proxy/ca-rotate.sh (real openssl, stub docker and systemctl) ------------------------------------
+echo 'proxy/ca-rotate.sh (real openssl; stub docker and systemctl; RSA 2048 unless stated)'
+CAS=$ROOT/proxy/ca-rotate.sh
+C=$T/ca-test
+mkdir -p "$C/bin"
+cat >"$C/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >>"$CA_CALLS"
+case "${1:-} ${2:-}" in
+  'info '*) exit "${DOCKER_INFO_RC:-0}" ;;
+  'volume inspect') [[ -f $CA_STATE/volume ]] ;;
+  'volume rm')
+    [[ ${VOL_RM_RC:-0} == 0 ]] || exit "$VOL_RM_RC"
+    rm -f "$CA_STATE/volume"
+    ;;
+esac
+STUB
+cat >"$C/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >>"$CA_CALLS"
+case ${1:-} in
+  cat) [[ -f $CA_STATE/unit ]] ;;
+  is-active) [[ -f $CA_STATE/active ]] ;;
+  stop) rm -f "$CA_STATE/active" ;;
+  start) : >"$CA_STATE/active" ;;
+esac
+STUB
+chmod +x "$C/bin/docker" "$C/bin/systemctl"
+export CA_CALLS=$C/calls CA_STATE=$C/state
+CAENV=()
+NOW=$(date +%s)
+
+# okif DESC 'EXPRESSION': EXPRESSION is evaluated here, in the current shell, after the step ran
+okif() {
+  local desc=$1
+  if eval "$2"; then pass "$desc"; else fail "$desc"; fi
+}
+ca_reset() {
+  rm -rf "$C/base" "$C/state" "$C/calls" "$C/hosts.txt"
+  mkdir -p "$C/state"
+  : >"$C/calls"
+  printf '# hosts\nregistry.npmjs.org\nnodejs.org\nfiles.pythonhosted.org\n' >"$C/hosts.txt"
+  CAENV=()
+}
+# ca ARGS...: run the script against the stubs; CAENV holds extra VAR=value settings
+ca() {
+  rc=0
+  out=$(env "PATH=$C/bin:$PATH" "PROXY_CA_BASE=$C/base" "PROXY_ALLOWLIST_FILE=$C/hosts.txt" \
+    CA_ALLOW_NONROOT=1 CA_RSA_BITS=2048 ${CAENV[@]+"${CAENV[@]}"} "$CAS" "$@" 2>&1) || rc=$?
+}
+link_name() { if [[ -L $C/base/$1 ]]; then basename "$(readlink "$C/base/$1")"; fi; }
+aid() { link_name active; }
+sid() { link_name staged; }
+ntrust() { find "$C/base/trust" -name '*.crt' 2>/dev/null | wc -l; }
+ngen() { find "$C/base/gen" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l; }
+calls_has() { grep -qxF -- "$1" "$C/calls"; }
+calls_line() { { grep -nxF -- "$1" "$C/calls" || true; } | head -n 1 | cut -d: -f1; }
+out_has() { grep -qF -- "$1" <<<"$out"; }
+cert_ext() { openssl x509 -in "$C/base/gen/$1/ca.pem" -noout -ext "$2"; }
+# leaf_verifies HOST [CA_ID]: sign a leaf for HOST with that CA's key (test only), then verify it
+leaf_verifies() {
+  local host=$1 id=${2:-$(aid)} d=$C/leaf
+  rm -rf "$d"
+  mkdir -p "$d"
+  openssl req -new -newkey rsa:2048 -nodes -keyout "$d/k" -subj "/CN=$host" -out "$d/csr" 2>/dev/null
+  openssl x509 -req -in "$d/csr" -CA "$C/base/gen/$id/ca.pem" -CAkey "$C/base/gen/$id/ca.key" \
+    -CAcreateserial -days 1 -extfile <(printf 'subjectAltName=DNS:%s\n' "$host") -out "$d/leaf.pem" 2>/dev/null
+  openssl verify -CAfile "$C/base/gen/$id/ca.pem" "$d/leaf.pem" >"$d/result" 2>&1
+}
+violation() { grep -q 'permitted subtree violation' "$C/leaf/result"; }
+rejected() { ! leaf_verifies "$@" && violation; }
+set_hosts() { printf '%s\n' "$@" >"$C/hosts.txt"; }
+H4=(nodejs.org files.pythonhosted.org registry.npmjs.org static.rust-lang.org)
+
+ca_reset
+ca status
+okif 'status with nothing issued works and plans the first issue' '[[ $rc == 0 ]] && out_has "next:      init"'
+ca bogus
+okif 'an unknown command is refused (78)' '[[ $rc == 78 ]]'
+ca activate bogus
+okif 'an unknown option is refused (78)' '[[ $rc == 78 ]]'
+if ((EUID != 0)); then
+  rc=0
+  out=$(env "PATH=$C/bin:$PATH" "PROXY_CA_BASE=$C/base" "PROXY_ALLOWLIST_FILE=$C/hosts.txt" "$CAS" auto 2>&1) || rc=$?
+  okif 'a run without root is refused (78)' '[[ $rc == 78 ]]'
+fi
+rm -f "$C/hosts.txt"
+ca auto
+okif 'a missing allowlist is refused (78)' '[[ $rc == 78 ]]'
+: >"$C/hosts.txt"
+ca auto
+okif 'an empty allowlist is refused (78)' '[[ $rc == 78 ]]'
+for bad in '*.example.org' '.example.org' 'Example.org' 'example' 'example.org:443' 'https://example.org'; do
+  set_hosts nodejs.org "$bad"
+  ca auto
+  okif "allowlist entry '$bad' is refused (78) and nothing is issued" '[[ $rc == 78 && ! -e $C/base/active ]] && out_has "line 2"'
+done
+
+# first issue, with the production key size
+ca_reset
+: >"$C/state/volume"
+CAENV=(CA_RSA_BITS=3072)
+ca auto
+okif 'the first run issues and activates a CA' '[[ $rc == 0 && -L $C/base/active && ! -e $C/base/staged ]]'
+ID=$(aid)
+CERT=$C/base/gen/$ID/ca.pem
+FPR=$(openssl x509 -in "$CERT" -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr A-F a-f | cut -c1-12)
+okif 'the generation id is the start of the certificate fingerprint' '[[ $FPR == "$ID" ]]'
+okif 'the key is RSA 3072' 'openssl pkey -in "$C/base/gen/$ID/ca.key" -text -noout | grep -q "3072 bit"'
+okif 'the key belongs to the certificate' '[[ $(openssl pkey -in "$C/base/gen/$ID/ca.key" -pubout | sha256sum) == "$(openssl x509 -in "$CERT" -pubkey -noout | sha256sum)" ]]'
+okif 'valid for 90 days (more than 89, less than 91)' 'openssl x509 -in "$CERT" -noout -checkend $((89 * 86400)) >/dev/null && ! openssl x509 -in "$CERT" -noout -checkend $((91 * 86400)) >/dev/null'
+BC=$(cert_ext "$ID" basicConstraints)
+KU=$(cert_ext "$ID" keyUsage)
+NC=$(cert_ext "$ID" nameConstraints)
+okif 'basicConstraints is critical, CA:TRUE, pathlen:0' 'grep -q "critical" <<<"$BC" && grep -q "CA:TRUE, pathlen:0" <<<"$BC"'
+okif 'keyUsage is critical, certificate and CRL signing only' 'grep -q "critical" <<<"$KU" && grep -qx " *Certificate Sign, CRL Sign" <<<"$KU"'
+okif 'nameConstraints are critical' 'grep -q "critical" <<<"$NC"'
+okif 'the permitted names are exactly the allowlist' '[[ $(sed -n "s/^ *DNS://p" <<<"$NC" | sort | tr "\n" " ") == "files.pythonhosted.org nodejs.org registry.npmjs.org " ]]'
+okif 'there are no excluded names and no other name types' '! grep -qE "Excluded|IP:|email:|URI:" <<<"$NC"'
+WANT_HOSTS=$'files.pythonhosted.org\nnodejs.org\nregistry.npmjs.org'
+okif 'the generation keeps the normalised allowlist' '[[ $(cat "$C/base/gen/$ID/hosts.txt") == "$WANT_HOSTS" ]]'
+okif 'key 0640, certificate 0644, directory 0750' '[[ $(stat -c %a "$C/base/gen/$ID/ca.key") == 640 && $(stat -c %a "$CERT") == 644 && $(stat -c %a "$C/base/gen/$ID") == 750 ]]'
+okif 'trust/ holds exactly the certificate, world-readable' '[[ $(ls "$C/base/trust") == "$ID.crt" && $(stat -c %a "$C/base/trust/$ID.crt") == 644 ]] && cmp -s "$CERT" "$C/base/trust/$ID.crt"'
+okif 'no scratch directory is left behind' '[[ -z $(ls -A "$C/base/gen" | grep -v "^$ID\$" || true) ]]'
+okif 'the first issue wiped the certificate volume' 'calls_has "docker volume rm squid-ssldb"'
+okif 'with no proxy unit installed there is no systemctl stop or start' '! grep -qE "systemctl (stop|start)" "$C/calls"'
+okif 'a leaf for an allowlisted host verifies' 'leaf_verifies nodejs.org'
+okif 'a subdomain of a listed host verifies (a name constraint covers subdomains)' 'leaf_verifies cdn.nodejs.org'
+okif 'a leaf for github.com is rejected: permitted subtree violation' 'rejected github.com'
+okif 'a leaf for another host is rejected' 'rejected example.com'
+okif 'a look-alike suffix host is rejected' 'rejected nodejs.org.evil.example'
+okif 'a look-alike prefix host is rejected' 'rejected evilnodejs.org'
+ca status
+okif 'status shows the active CA as current and nothing staged' 'out_has "allowlist current" && out_has "staged:    none"'
+okif 'status never prints key material' '! grep -qE "PRIVATE|BEGIN|MII" <<<"$out"'
+: >"$C/calls"
+CAENV=()
+ca auto
+okif 'a second run changes nothing' '[[ $rc == 0 && $(aid) == "$ID" && $(ntrust) == 1 ]]'
+okif 'and touches neither Docker nor systemd' '[[ ! -s $C/calls ]]'
+printf '# reordered, commented\nnodejs.org\n\nfiles.pythonhosted.org\nregistry.npmjs.org\n' >"$C/hosts.txt"
+ca auto
+okif 'reordering or commenting the allowlist does not start a rotation' '[[ -z $(sid) && $(ntrust) == 1 ]]'
+
+# allowlist change: stage, wait, activate, clean up
+set_hosts "${H4[@]}"
+ca status
+okif 'status flags the changed allowlist and plans to stage' 'out_has "allowlist CHANGED" && out_has "next:      stage"'
+ca auto
+OLD=$ID
+NEW=$(sid)
+okif 'a changed allowlist stages a new CA, the active one stays' '[[ $rc == 0 && -n $NEW && $NEW != "$OLD" && $(aid) == "$OLD" ]]'
+okif 'both certificates are in trust/' '[[ $(ntrust) == 2 && -f $C/base/trust/$OLD.crt && -f $C/base/trust/$NEW.crt ]]'
+okif 'the staged CA permits the new host, the active one does not' 'cert_ext "$NEW" nameConstraints | grep -q static.rust-lang.org && ! cert_ext "$OLD" nameConstraints | grep -q static.rust-lang.org'
+okif 'a leaf for the new host verifies against the staged CA' 'leaf_verifies static.rust-lang.org "$NEW"'
+okif 'and is rejected by the active CA' 'rejected static.rust-lang.org "$OLD"'
+ca auto
+okif 'an immediate second run only waits' '[[ $rc == 0 && $(aid) == "$OLD" ]] && out_has "wait"'
+CAENV=("CA_NOW=$((NOW + 23 * 3600))")
+ca auto
+okif 'after 23 h it still waits' '[[ $rc == 0 && $(aid) == "$OLD" ]] && out_has "wait"'
+ca activate
+okif 'activate by hand before 24 h is refused and points to --force' '[[ $rc == 1 && $(aid) == "$OLD" ]] && out_has -- "--force"'
+: >"$C/state/volume"
+: >"$C/calls"
+CAENV=("CA_NOW=$((NOW + 25 * 3600))")
+ca auto
+okif 'after 25 h the staged CA is activated' '[[ $rc == 0 && $(aid) == "$NEW" && -z $(sid) ]]'
+okif 'the certificate volume was wiped' 'calls_has "docker volume rm squid-ssldb"'
+okif 'the old certificate stays in trust/ for now' '[[ $(ntrust) == 2 ]]'
+okif 'the activated generation records when' 'grep -q "^ACTIVATED_AT=" "$C/base/gen/$NEW/meta"'
+ca auto
+okif 'the next run cleans up: old certificate out of trust/, old key deleted' '[[ $(ntrust) == 1 && $(ngen) == 1 && ! -e $C/base/gen/$OLD && -f $C/base/trust/$NEW.crt ]]'
+ca auto
+okif 'then the rotation is finished' '[[ $rc == 0 ]] && out_has "none"'
+
+# activation with the proxy unit installed
+ID=$(aid)
+set_hosts "${H4[@]}" proxy.golang.org
+CAENV=("CA_NOW=$NOW")
+ca auto
+CAENV=("CA_NOW=$((NOW + 25 * 3600))")
+: >"$C/state/unit"
+: >"$C/state/active"
+: >"$C/state/volume"
+: >"$C/calls"
+ca auto
+STOP=$(calls_line 'systemctl stop runners-proxy.service')
+WIPE=$(calls_line 'docker volume rm squid-ssldb')
+START=$(calls_line 'systemctl start runners-proxy.service')
+okif 'with the proxy running: stop, wipe, start, in that order' '[[ -n $STOP && -n $WIPE && -n $START && $STOP -lt $WIPE && $WIPE -lt $START ]]'
+okif 'the proxy runs again and the CA changed' '[[ -f $C/state/active && $(aid) != "$ID" ]]'
+ca auto
+rm -f "$C/state/active"
+set_hosts "${H4[@]}"
+CAENV=("CA_NOW=$NOW")
+ca auto
+CAENV=("CA_NOW=$((NOW + 25 * 3600))")
+: >"$C/calls"
+ca auto
+okif 'a proxy that an admin stopped stays stopped, and is not stopped again' '[[ ! -f $C/state/active ]] && ! grep -qE "systemctl (start|stop)" "$C/calls"'
+
+# failures during activation change nothing
+ca auto
+ID=$(aid)
+set_hosts "${H4[@]}" repo.maven.apache.org
+CAENV=("CA_NOW=$NOW")
+ca auto
+STAGED=$(sid)
+: >"$C/state/active"
+: >"$C/state/volume"
+CAENV=("CA_NOW=$((NOW + 25 * 3600))" VOL_RM_RC=1)
+: >"$C/calls"
+ca auto
+okif 'a volume that cannot be removed aborts the activation (exit 1)' '[[ $rc == 1 ]] && out_has "nothing was changed"'
+okif 'the active and staged CA are unchanged' '[[ $(aid) == "$ID" && $(sid) == "$STAGED" ]]'
+okif 'the proxy that was stopped runs again' '[[ -f $C/state/active ]] && grep -q "systemctl start" "$C/calls"'
+CAENV=("CA_NOW=$((NOW + 25 * 3600))" DOCKER_INFO_RC=1)
+ca auto
+okif 'an unreachable Docker daemon postpones the activation (exit 1)' '[[ $rc == 1 && $(aid) == "$ID" && $(sid) == "$STAGED" ]]'
+CAENV=("CA_NOW=$((NOW + 25 * 3600))")
+ca auto
+okif 'the next run succeeds once the fault is gone' '[[ $rc == 0 && $(aid) == "$STAGED" ]]'
+ca auto
+
+# the allowlist changes again while a CA is staged
+set_hosts "${H4[@]}" repo.maven.apache.org proxy.golang.org
+CAENV=("CA_NOW=$NOW")
+ca auto
+FIRST=$(sid)
+set_hosts "${H4[@]}" repo.maven.apache.org
+ca auto
+SECOND=$(sid)
+okif 'a second change restages and drops the earlier staged CA' '[[ -n $SECOND && $SECOND != "$FIRST" && ! -e $C/base/gen/$FIRST && ! -e $C/base/trust/$FIRST.crt && $(ntrust) == 2 ]]'
+ca activate --force
+okif 'activate --force (a dry run) works before 24 h' '[[ $rc == 0 && $(aid) == "$SECOND" ]]'
+ca cleanup
+okif 'cleanup by hand removes the retired CA' '[[ $(ntrust) == 1 && $(ngen) == 1 ]]'
+mkdir -p "$C/base/gen/.new.junk"
+ca cleanup
+okif 'cleanup also removes an interrupted issue' '[[ ! -e $C/base/gen/.new.junk ]]'
+
+# expiry
+ca_reset
+ca auto
+OLD=$(aid)
+CAENV=("CA_NOW=$((NOW + 59 * 86400))")
+ca auto
+okif 'with more than 30 days left nothing starts' '[[ -z $(sid) ]]'
+CAENV=("CA_NOW=$((NOW + 61 * 86400))")
+ca auto
+okif 'with less than 30 days left a new CA is staged' '[[ -n $(sid) && $(aid) == "$OLD" ]] && out_has "expires in"'
+ca_reset
+CAENV=(CA_DAYS=1)
+ca auto
+OLD=$(aid)
+CAENV=("CA_NOW=$NOW")
+ca auto
+STAGED=$(sid)
+okif 'a CA that expires soon stages its successor' '[[ -n $STAGED && $(aid) == "$OLD" ]]'
+CAENV=("CA_NOW=$((NOW + 3 * 3600))" CA_MIN_STAGE_SEC=999999999)
+ca auto
+okif 'the successor waits while the old CA is still valid' '[[ $(aid) == "$OLD" ]] && out_has "wait"'
+CAENV=("CA_NOW=$((NOW + 2 * 86400))" CA_MIN_STAGE_SEC=999999999)
+ca auto
+okif 'once the active CA has expired the staged one takes over at once' '[[ $(aid) == "$STAGED" ]] && out_has "takeover"'
+ca_reset
+CAENV=(CA_DAYS=1)
+ca auto
+OLD=$(aid)
+CAENV=("CA_NOW=$((NOW + 2 * 86400))")
+ca auto
+okif 'an expired CA with nothing staged is reissued and activated at once' '[[ $(aid) != "$OLD" && -z $(sid) && $(ntrust) == 2 ]] && out_has "reissue"'
+ca auto
+okif 'and the expired one is cleaned up on the next run' '[[ $(ntrust) == 1 && $(ngen) == 1 ]]'
+
+# explicit stage with an active CA, and the lock
+ca_reset
+ca auto
+OLD=$(aid)
+ca stage
+okif 'stage with an active CA only stages' '[[ $(aid) == "$OLD" && -n $(sid) && $(ntrust) == 2 ]]'
+flock "$C/base/.lock" sleep 3 &
+LOCKER=$!
+sleep 0.5
+ca auto
+okif 'a run while another holds the lock fails (exit 1)' '[[ $rc == 1 ]] && out_has "another run"'
+kill "$LOCKER" 2>/dev/null || true
+wait "$LOCKER" 2>/dev/null || true
+
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
