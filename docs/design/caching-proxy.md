@@ -52,6 +52,18 @@ tracks progress). Reviewed drafts: `proxy/squid.conf.template`, `proxy/allowlist
     is a later clean-up). Squid still caches generated certificates in memory. Verified against the
     runner image's Python 3.14 with `urllib`, `requests`, `httpx`, `aiohttp`, `pip` and `curl`; the proxy
     smoke test and `check-phase7.sh service` now require strict verification for every decrypted host.
+13. Slot wiring details (step 4). The decision between proxied and degraded mode lives in
+    `slots/lib/proxy.sh`, a library sourced by `slot-run.sh` and by `scripts/accept-phase7.sh`, so the
+    acceptance script exercises the code the slots run. It validates `PROXY_ADDR`, reads the image label
+    (pulling the pinned image first when it is not local yet), requires a certificate in `trust/`, and
+    probes the proxy inside the `runners` namespace; any failure is a journal warning and an empty
+    argument list, never a failed start. The trust directory is mounted at `/run/proxy-trust`; the runner
+    entrypoint validates every certificate with `openssl x509`, installs it with
+    `update-ca-certificates` and writes the bundle `NODE_EXTRA_CA_CERTS` points at
+    (`/etc/ssl/gh-runners-proxy-ca.pem`). If that fails the entrypoint unsets the proxy variables for the
+    container and carries on: degraded mode also inside the container. The inner `dockerd` is started
+    without any proxy or CA variable. `gh-runner@.service` is ordered `After=runners-proxy.service` (it
+    does not require it).
 
 ## Goal
 

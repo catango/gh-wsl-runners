@@ -21,17 +21,6 @@ die() {
   exit 1
 }
 
-# As PID 1 the runner would not reap orphaned processes (job steps leave zombies behind).
-# Re-execute behind docker-init (tini, shipped with docker-ce) unless the container runs with --init.
-if [[ $$ -eq 1 && -x $DOCKER_INIT ]]; then
-  exec "$DOCKER_INIT" -- "$0" "$@"
-fi
-
-[[ $EUID -eq 0 ]] || die 'must start as root: it starts dockerd, then drops to the runner user'
-if (($# == 0)); then
-  [[ -n ${JITCONFIG:-} ]] || die 'JITCONFIG is not set (pass it with --env-file)'
-fi
-
 # cgroup v2: dockerd creates child cgroups under the container's own cgroup. The kernel forbids
 # that while processes sit in the cgroup itself ("no internal processes"), so move everything into
 # a child first, then delegate the controllers. Same approach as the upstream docker:dind image.
@@ -63,10 +52,52 @@ check_docker_root() {
     || die '/var/lib/docker is on overlayfs: start the container with an anonymous volume (-v /var/lib/docker)'
 }
 
+# Phase 7: the host mounts the local proxy CA certificates read-only into PROXY_TRUST_DIR and sets the
+# proxy variables (slot-run.sh, "proxied mode"). Trust them before anything makes a TLS connection.
+# NODE_EXTRA_CA_CERTS points at the bundle written here. Any failure turns the proxy off for this
+# container (degraded mode: the job runs uncached) instead of failing the slot: the proxy is an
+# optimisation, never a dependency.
+PROXY_TRUST_DIR=${PROXY_TRUST_DIR:-/run/proxy-trust}
+PROXY_CA_BUNDLE=${PROXY_CA_BUNDLE:-/etc/ssl/gh-runners-proxy-ca.pem}
+CA_STORE_DIR=${CA_STORE_DIR:-/usr/local/share/ca-certificates}
+# Variables set by the host for proxied mode, and the ones dockerd must never inherit: it would
+# otherwise send its registry pulls through the proxy, which does not serve the mirror's traffic.
+PROXY_VARS=(HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy
+  SSL_CERT_FILE REQUESTS_CA_BUNDLE PIP_CERT CARGO_HTTP_CAINFO NODE_EXTRA_CA_CERTS)
+
+install_proxy_trust() {
+  local crt n=0 name
+  : >"$PROXY_CA_BUNDLE" || return 1
+  for crt in "$PROXY_TRUST_DIR"/*.crt; do
+    [[ -f $crt ]] || continue
+    # Only a parseable certificate, never an arbitrary file, enters the trust store.
+    openssl x509 -in "$crt" -noout 2>/dev/null || return 1
+    name=$(basename "$crt" .crt)
+    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+    openssl x509 -in "$crt" >"$CA_STORE_DIR/gh-runners-proxy-$name.crt" || return 1
+    openssl x509 -in "$crt" >>"$PROXY_CA_BUNDLE" || return 1
+    n=$((n + 1))
+  done
+  ((n > 0)) || return 1
+  update-ca-certificates >/dev/null 2>&1 || return 1
+  log "proxy: trusting $n local CA certificate(s) from $PROXY_TRUST_DIR"
+}
+
+setup_proxy() {
+  local var
+  [[ -d $PROXY_TRUST_DIR ]] || return 0
+  if install_proxy_trust; then
+    return 0
+  fi
+  log "warning: cannot install the proxy CA certificates from $PROXY_TRUST_DIR; running without the proxy (uncached)"
+  for var in "${PROXY_VARS[@]}"; do unset "$var"; done
+}
+
 start_dockerd() {
-  local pid i
-  # JITCONFIG must not leak into dockerd's environment.
-  env -u JITCONFIG dockerd >"$DOCKERD_LOG" 2>&1 &
+  local pid i v unset_vars=()
+  for v in "${PROXY_VARS[@]}"; do unset_vars+=(-u "$v"); done
+  # JITCONFIG must not leak into dockerd's environment, and neither must the proxy variables.
+  env -u JITCONFIG "${unset_vars[@]}" dockerd >"$DOCKERD_LOG" 2>&1 &
   pid=$!
   for ((i = 0; i < DOCKERD_TIMEOUT * 2; i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -83,8 +114,25 @@ start_dockerd() {
   die "dockerd did not become ready within ${DOCKERD_TIMEOUT}s"
 }
 
+# scripts/test-image-entrypoint.sh sources this file to test the functions above: stop here then.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+  return 0
+fi
+
+# As PID 1 the runner would not reap orphaned processes (job steps leave zombies behind).
+# Re-execute behind docker-init (tini, shipped with docker-ce) unless the container runs with --init.
+if [[ $$ -eq 1 && -x $DOCKER_INIT ]]; then
+  exec "$DOCKER_INIT" -- "$0" "$@"
+fi
+
+[[ $EUID -eq 0 ]] || die 'must start as root: it starts dockerd, then drops to the runner user'
+if (($# == 0)); then
+  [[ -n ${JITCONFIG:-} ]] || die 'JITCONFIG is not set (pass it with --env-file)'
+fi
+
 setup_cgroup_v2
 check_docker_root
+setup_proxy
 start_dockerd
 
 cd "$RUNNER_DIR"

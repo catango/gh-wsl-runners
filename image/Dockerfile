@@ -127,7 +127,8 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
 LABEL org.opencontainers.image.title="runner-ubuntu-26.04" \
-      org.opencontainers.image.description="Ephemeral GitHub Actions runner with Docker-in-Docker on Ubuntu 26.04"
+      org.opencontainers.image.description="Ephemeral GitHub Actions runner with Docker-in-Docker on Ubuntu 26.04" \
+      gh-runners.proxy-trust="1"
 
 # Starts as root (needs to start dockerd), runs the Actions runner as "runner".
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
