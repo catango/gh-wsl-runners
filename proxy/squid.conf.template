@@ -34,6 +34,10 @@ ssl_bump splice all
 
 # --- Caching -----------------------------------------------------------------------------------
 acl cache_hosts dstdomain "/etc/squid/allowlist/hosts.txt"
+# Allowlisted hosts can also serve private content (private npm packages): a request that carries
+# credentials is neither answered from the cache nor stored, whatever the upstream cache headers say.
+acl has_auth req_header Authorization .
+cache deny has_auth
 cache allow cache_hosts
 cache deny all
 
@@ -58,6 +62,8 @@ refresh_pattern . 0 20% 4320
 # --- Hygiene -------------------------------------------------------------------------------------
 via off
 forwarded_for delete
+# The ICMP pinger needs raw sockets, which the container does not have (and Squid does not need).
+pinger_enable off
 httpd_suppress_version_string on
 access_log stdio:/dev/stdout
 cache_log stdio:/dev/stderr

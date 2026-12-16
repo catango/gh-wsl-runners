@@ -1,0 +1,45 @@
+name: proxy-image-check
+
+# Build-only check of the caching proxy image for pull requests: nothing is pushed, nothing is signed.
+# Publishing is a separate workflow (proxy-image-build.yml) that only runs on main, on a schedule,
+# or by hand. The smoke test generates a throwaway CA inside the job.
+
+on:
+  pull_request:
+    paths:
+      - 'proxy/**'
+      - 'scripts/smoke-proxy-image.sh'
+      - '.github/workflows/proxy-image-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proxy-image-check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: proxy
+          push: false
+          load: true
+          provenance: false
+          sbom: false
+          tags: runner-proxy:ci
+
+      - name: Smoke test (config parse, hardened start, interception, caching, Authorization rule)
+        run: scripts/smoke-proxy-image.sh runner-proxy:ci

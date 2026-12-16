@@ -153,10 +153,11 @@ Slot count and limits come from config, not code.
 | `README.md`, `SECURITY.md`, `.mise.toml`, `.gitattributes` | done | Entry page and doc links, vulnerability reporting, pinned lint tools (keep in step with `scripts/install-lint-tools.sh`), CRLF rule for `*.cmd` |
 | `docs/design/caching-proxy.md` | approved design | Phase 7 design; this file's Phase 7 section summarises it |
 | `scripts/test-proxy.sh` | drafted | Tests of the proxy entrypoint (stub `squid`) and the StoreID helper; later the CA and proxy-service tests; part of `scripts/lint.sh` |
-| `.github/workflows/proxy-image-check.yml`, `.github/workflows/proxy-image-build.yml` | planned | PR build-only check of the proxy image (throwaway CA, `entrypoint.sh check`, smoke test) and the publishing workflow (same triggers, permissions and attestation as `runner-image-build.yml`) |
-| `scripts/check-phase7.sh <part>`, `scripts/accept-phase7.sh <scenario>` | planned | Per step: read-only PASS/FAIL report with evidence (parts `image`, `ca`, `service`, `slots`, `stats`, `all`) and the scenarios that change state (proxied, degraded, cache, mise, rotation); both save a secret-free report under `/tmp` |
-| `proxy/squid.conf.template`, `proxy/allowlist/hosts.txt` | reviewed drafts, never run | Squid config (selective bump, cache rules) and the allowlist that drives both the bump/cache ACLs and the CA name constraints |
-| `proxy/Dockerfile`, `proxy/entrypoint.sh` | drafted, entrypoint tested with stub `squid`; image never built or run | Proxy image: `ubuntu:26.04` by digest, `squid-openssl`, runs as `proxy`; entrypoint renders the template, initialises ssl_db and cache dir |
+| `.github/workflows/proxy-image-check.yml`, `.github/workflows/proxy-image-build.yml` | drafted, pass `actionlint`; never run on GitHub | PR build-only check of the proxy image (throwaway CA, `entrypoint.sh check`, smoke test) and the publishing workflow (push to `main` on `proxy/**`, weekly, manual; same permissions, smoke test of the pushed digest and attestation as `runner-image-build.yml`) |
+| `scripts/smoke-proxy-image.sh` | done: ran locally against a locally built image (2026-12-16, Squid 7.7) | Proxy image smoke test shared by both workflows: throwaway CA, hardened start on empty volumes, decrypt vs tunnel, miss then hit, no caching with `Authorization` (negative control run), refused ports |
+| `scripts/check-phase7.sh <part>`, `scripts/accept-phase7.sh <scenario>` | `check-phase7.sh image` drafted, ran against a local registry (the two attestation and source-label checks fail for an unattested local build, as expected); the rest planned | Per step: read-only PASS/FAIL report with evidence (parts `image`, `ca`, `service`, `slots`, `stats`, `all`) and the scenarios that change state (proxied, degraded, cache, mise, rotation); both save a secret-free report under `/tmp` |
+| `proxy/squid.conf.template`, `proxy/allowlist/hosts.txt` | reviewed; run in the smoke test (Squid 7.7), not on a host | Squid config (selective bump, cache rules, no caching with `Authorization`, pinger off) and the allowlist that drives both the bump/cache ACLs and the CA name constraints |
+| `proxy/Dockerfile`, `proxy/entrypoint.sh` | built and smoke-tested locally; not published, not run on a host | Proxy image: `ubuntu:26.04` by digest, `squid-openssl`, runs as `proxy`; entrypoint renders the template, initialises ssl_db and cache dir |
 | `proxy/storeid-github-assets.sh` (installed as `storeid-github-assets`; tests in `scripts/test-proxy.sh`, part of `scripts/lint.sh`) | drafted, unit-tested; URL shapes not yet seen on the real host | StoreID helper: query-less cache key for GitHub release-asset URLs only, `ERR` for everything else |
 | `proxy/ca-rotate.sh`, `host/systemd/runners-proxy-ca.{service,timer}` | planned | Name-constrained CA generation and staged rotation (stage, activate, clean up); daily timer |
 | `host/systemd/runners-proxy.service` | planned | Runs the hardened proxy container on the runner daemon |
@@ -409,9 +410,12 @@ per IP when unauthenticated. Advice for the private target repos (`docs/proxy.md
 lockfiles with hashes (`mise.lock`, npm integrity, `pip --require-hashes`, Gradle dependency
 verification) so a poisoned cache entry fails verification.
 
-Status: step 1 sources are in the repo (image, StoreID helper, entrypoint, tests; nothing built or run
-on a host yet). Plan, one reviewable step each, with its check script: (0) docs and design fixes, done;
-(1) proxy image CI and publishing, plus the `Authorization` cache rule; (2) CA tooling and its timer;
+Status: steps 0 and 1 are written; nothing has run on the real host or on GitHub yet. Step 1 was
+verified locally (image built, `scripts/smoke-proxy-image.sh` passes, `check-phase7.sh image` run
+against a local registry); it still needs its workflows to run on GitHub and the human to pin
+`PROXY_IMAGE` and run `check-phase7.sh image`. Plan, one reviewable step each, with its check script:
+(0) docs and design fixes, done; (1) proxy image CI and publishing, plus the `Authorization` cache
+rule, written; (2) CA tooling and its timer;
 (3) `runners-proxy.service`, `install.sh` and config; (4) slot wiring, runner image entrypoint and
 label; (5) `proxy-stats.sh`, the remaining scenarios, `docs/proxy.md`, README link.
 
@@ -484,6 +488,11 @@ label; (5) `proxy-stats.sh`, the remaining scenarios, `docs/proxy.md`, README li
   `install.sh` and held with `apt-mark hold`; change the pins there to upgrade.
 - Phase 3 (human, inside `gh-runners`): fill `/etc/gh-runners/runners.env`, `git pull && sudo ./install.sh`, then `sudo scripts/check-phase3.sh`; scenarios in `docs/slots.md`.
 - Phase 4 (human, inside `gh-runners`): add `MIRROR_IMAGE` to `runners.env` (`config/runners.env.example`), `git pull && sudo ./install.sh`, then `sudo scripts/check-phase4.sh`; acceptance job in `docs/mirror.md`.
+- Phase 7 (human, inside `gh-runners`): per step, `git pull && sudo ./install.sh` where the step installs
+  something, then `sudo scripts/check-phase7.sh <part>` (read-only) and, for state-changing checks,
+  `sudo scripts/accept-phase7.sh <scenario>`. Step 1: `sudo scripts/check-phase7.sh image <PROXY_IMAGE>`.
+  Local proxy image test in the dev distro (rootless Docker): `docker build -t runner-proxy:dev proxy &&
+  scripts/smoke-proxy-image.sh runner-proxy:dev` (needs internet; not part of `scripts/lint.sh`).
 - Phase 1 acceptance (human, inside `gh-runners`, after `install.sh`): `sudo scripts/check-phase1.sh`.
   Read-only; prints PASS/FAIL with evidence plus diagnostics, saves the report under `/tmp` and
   prints its path. Paste the output back. The other-distro isolation check stays manual.
