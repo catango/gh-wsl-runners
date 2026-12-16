@@ -14,6 +14,7 @@ language runtimes, package tarballs) are downloaded once instead of once per job
 | Traffic | What the proxy does |
 |---|---|
 | Hosts in the allowlist (`/etc/gh-runners/proxy/hosts.txt`, source: `proxy/allowlist/hosts.txt`) | Decrypts HTTPS with the local CA and caches `GET` and `HEAD`. |
+| apt mirrors on port 80 (`proxy/allowlist/http-hosts.txt`, baked into the proxy image) | Caches `GET` and `HEAD` of plain HTTP. No TLS is involved, so no CA constraint applies. Packages and `by-hash` files are kept for a long time; `InRelease`, `Packages` and other `dists/` metadata follow the mirror's own freshness and are revalidated when `apt` asks. |
 | Every other host (`CONNECT` to port 443) | Tunnels the connection untouched. Nothing is decrypted or cached. |
 | GitHub control plane, Actions storage, `ghcr.io` (`PROXY_NO_PROXY`) | Never reaches the proxy: the job connects directly. |
 | Containers started inside a job (`docker run`, `docker build`) | No proxy settings, they go direct. Docker Hub pulls use the registry mirror. |
@@ -144,6 +145,11 @@ Watch the Squid security advisories: a fixed Squid release means a rebuild and a
 - **A poisoned cache entry.** The proxy verifies upstream certificates, but a compromised upstream or a bug
   could still put bad bytes in the cache. Lockfiles with hashes make that fail verification instead of
   running (section 6).
+- **apt through the plain-HTTP cache.** `apt` verifies the signed metadata and the package hashes itself, so a
+  poisoned entry fails verification there. The list of mirrors is in the proxy image, so a change is reviewed and
+  ships as a new digest. HTTPS requests to those hosts are tunnelled, not cached.
+- **Disk share.** The cache is one LRU store: a large volume of `.deb` files can evict tool binaries earlier.
+  Watch the hit ratio per host with `proxy-stats.sh`; raise `PROXY_CACHE_MB` if needed.
 - **The CA key is on the host** (`/etc/gh-runners/proxy-ca/gen/<id>/ca.key`, `0640` root:`13`). The
   name constraints limit what it can sign. It is never installed in `gh-runners` itself, in other distros,
   on Windows or in an image.

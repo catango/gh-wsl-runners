@@ -102,13 +102,14 @@ ep_reset() {
   : >"$T/ca/ca.pem"
   : >"$T/ca/ca.key"
   printf '# comment\n\nnodejs.org\nregistry.npmjs.org\n' >"$T/allow/hosts.txt"
+  printf '# mirrors\ndeb.debian.org\narchive.ubuntu.com\n' >"$T/allow/http-hosts.txt"
   : >"$T/log"
 }
 # ep [VAR=value ...]: run the entrypoint against the stubs; EP_ARG is its argument
 ep() {
   rc=0
   out=$(env PROXY_TEMPLATE="$ROOT/proxy/squid.conf.template" PROXY_CONF="$T/run/squid.conf" \
-    PROXY_CA_DIR="$T/ca" PROXY_ALLOWLIST="$T/allow/hosts.txt" PROXY_SSL_DB="$T/ssldb" \
+    PROXY_CA_DIR="$T/ca" PROXY_ALLOWLIST="$T/allow/hosts.txt" PROXY_HTTP_HOSTS="$T/allow/http-hosts.txt" PROXY_SSL_DB="$T/ssldb" \
     PROXY_CACHE_DIR="$T/cache" PROXY_SCRATCH="$T/run" SQUID_BIN="$T/bin/squid" \
     CERTGEN_BIN="$T/bin/certgen" STUB_LOG="$T/log" STUB_CACHE_DIR="$T/cache" "$@" "$ENTRY" ${EP_ARG:+"$EP_ARG"} 2>&1) || rc=$?
 }
@@ -155,6 +156,31 @@ for bad in '*.example.org' '.example.org' 'Example.org' 'example.org:443' 'examp
   epcheck
   check "allowlist entry '$bad' is refused (78)" bash -c "[[ $rc == 78 ]] && grep -q 'line 2' <<<\"$out\""
 done
+# The plain-HTTP package mirror list (baked into the image)
+ep_reset; rm "$T/allow/http-hosts.txt"
+epcheck
+check 'a missing plain-HTTP mirror list is refused (78)' bash -c "[[ $rc == 78 ]] && grep -q 'http-hosts' <<<\"$out\""
+ep_reset; printf '# nothing\n' >"$T/allow/http-hosts.txt"
+epcheck
+check 'a plain-HTTP mirror list without hosts is refused (78)' rc_is 78
+for bad in '*.debian.org' '.debian.org' 'Deb.Debian.org' 'deb.debian.org:80' 'debian' 'http://deb.debian.org' 'deb.debian.org/debian'; do
+  ep_reset; printf 'deb.debian.org\n%s\n' "$bad" >"$T/allow/http-hosts.txt"
+  epcheck
+  check "plain-HTTP mirror entry '$bad' is refused (78)" bash -c "[[ $rc == 78 ]] && grep -q 'line 2' <<<\"$out\""
+done
+check 'the list in the repository passes the entrypoint rules' bash -c "PROXY_TEMPLATE='$ROOT/proxy/squid.conf.template' PROXY_CONF='$T/run/real.conf' PROXY_CA_DIR='$T/ca' PROXY_ALLOWLIST='$T/allow/hosts.txt' PROXY_HTTP_HOSTS='$ROOT/proxy/allowlist/http-hosts.txt' PROXY_SSL_DB='$T/ssldb' PROXY_CACHE_DIR='$T/cache' PROXY_SCRATCH='$T/run' SQUID_BIN='$T/bin/squid' STUB_LOG='$T/log' '$ENTRY' check >/dev/null 2>&1"
+
+# The Squid template: what may be cached
+TPL=$ROOT/proxy/squid.conf.template
+line_of() { grep -n -m1 -- "$1" "$TPL" | cut -d: -f1; }
+check 'plain-HTTP caching is limited to the mirror list and to port 80 traffic (proto HTTP)' bash -c "grep -qx 'cache allow plain_http http_cache_hosts' '$TPL' && grep -qx 'acl plain_http proto HTTP' '$TPL' && grep -qx 'acl http_cache_hosts dstdomain \"/etc/squid/http-cache-hosts.txt\"' '$TPL'"
+check 'requests with Authorization are denied before any cache allow' bash -c "[[ \$(grep -n -m1 '^cache deny has_auth' '$TPL' | cut -d: -f1) -lt \$(grep -n -m1 '^cache allow' '$TPL' | cut -d: -f1) ]]"
+check 'everything else is still denied last' bash -c "[[ \$(grep -c '^cache ' '$TPL') == 4 && \$(grep '^cache ' '$TPL' | tail -n 1) == 'cache deny all' ]]"
+check 'hash-addressed files are matched before the always-revalidate rule for dists/' bash -c "[[ \$(grep -n -m1 '^refresh_pattern -i /by-hash/' '$TPL' | cut -d: -f1) -lt \$(grep -n -m1 '^refresh_pattern -i /dists/' '$TPL' | cut -d: -f1) ]]"
+check 'apt metadata (dists/): the mirror own freshness is honoured, without one it is revalidated every time (no override-expire, no ignore-reload)' grep -qx 'refresh_pattern -i /dists/ 0 0% 0' "$TPL"
+check 'package files (deb, udeb) are kept like the other immutable archives' grep -qE '^refresh_pattern -i .*\|deb\|udeb\)\$ 10080 100% 525600 override-expire ignore-reload$' "$TPL"
+check 'the generic rule still comes last' bash -c "[[ \$(grep '^refresh_pattern' '$TPL' | tail -n 1) == 'refresh_pattern . 0 20% 4320' ]]"
+
 ep_reset; printf 'nodejs.org' >"$T/allow/hosts.txt"
 epcheck
 check 'a last line without a newline is accepted' rc_is 0

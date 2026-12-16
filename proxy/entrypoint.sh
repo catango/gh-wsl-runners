@@ -8,6 +8,7 @@
 # Inputs (mounted by runners-proxy.service):
 #   /etc/squid/ca/ca.pem, ca.key           active CA (read-only)
 #   /etc/squid/allowlist/hosts.txt         hosts to decrypt and cache (read-only)
+#   /etc/squid/http-cache-hosts.txt        package mirrors cached over plain HTTP (baked into the image)
 #   /var/lib/squid/ssl_db, /var/spool/squid  volumes: generated certificates, cache
 # Settings: PROXY_CACHE_MB (default 40000).
 #
@@ -20,6 +21,7 @@ TEMPLATE=${PROXY_TEMPLATE:-/etc/squid/squid.conf.template}
 CONF=${PROXY_CONF:-/run/squid/squid.conf}
 CA_DIR=${PROXY_CA_DIR:-/etc/squid/ca}
 ALLOWLIST=${PROXY_ALLOWLIST:-/etc/squid/allowlist/hosts.txt}
+HTTP_HOSTS=${PROXY_HTTP_HOSTS:-/etc/squid/http-cache-hosts.txt}
 SSL_DB=${PROXY_SSL_DB:-/var/lib/squid/ssl_db}
 CACHE_DIR=${PROXY_CACHE_DIR:-/var/spool/squid}
 SCRATCH=${PROXY_SCRATCH:-/run/squid}
@@ -53,6 +55,17 @@ validate() {
     hosts=$((hosts + 1))
   done <"$ALLOWLIST"
   ((hosts > 0)) || die_config "$ALLOWLIST has no hosts"
+  # The same rule for the plain-HTTP mirror list: exact names only (a leading dot would cover subdomains).
+  [[ -s $HTTP_HOSTS ]] || die_config "$HTTP_HOSTS is missing or empty"
+  n=0 hosts=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
+    [[ -z $line || $line == '#'* ]] && continue
+    [[ $line =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
+      || die_config "$HTTP_HOSTS line $n is not an exact lower-case hostname"
+    hosts=$((hosts + 1))
+  done <"$HTTP_HOSTS"
+  ((hosts > 0)) || die_config "$HTTP_HOSTS has no hosts"
 }
 
 # shellcheck disable=SC2016  # the single-quoted ${ is the literal placeholder marker

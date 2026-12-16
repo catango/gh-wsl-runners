@@ -3,6 +3,7 @@
 #
 # This image is PUBLIC. It holds no secrets: the CA key and the allowlist are mounted at runtime by
 # host/systemd/runners-proxy.service, and the config template is rendered by entrypoint.sh.
+# The plain-HTTP package mirror list (allowlist/http-hosts.txt) is the one list that is part of the image.
 #
 # Pins: base image by tag and digest (the same base as the runner image). Squid comes from the
 # Ubuntu archive; the host pins this image by digest (PROXY_IMAGE), so what runs only changes when
@@ -35,6 +36,7 @@ RUN [ "$(id -u proxy)" = 13 ] \
     && install -d -m 0755 /usr/local/lib/squid /etc/squid/ca /etc/squid/allowlist
 
 COPY squid.conf.template /etc/squid/squid.conf.template
+COPY allowlist/http-hosts.txt /etc/squid/http-cache-hosts.txt
 COPY storeid-github-assets.sh /usr/local/lib/squid/storeid-github-assets
 COPY sslcrtd-leaf.sh /usr/local/lib/squid/sslcrtd-leaf
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh

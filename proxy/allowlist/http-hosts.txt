@@ -1,0 +1,10 @@
+# Package mirrors whose plain-HTTP (port 80) downloads the proxy caches: what apt fetches by default.
+# Exact hostnames only, one per line, no wildcards. This list is baked into the proxy image (COPY in
+# proxy/Dockerfile, read by the Squid template), not mounted from the host: unlike proxy/allowlist/hosts.txt
+# no TLS is decrypted for these hosts, so no CA constraint applies, and a change here goes through review
+# and a new, digest-pinned image. apt verifies the signed metadata and the package hashes itself, so a
+# poisoned cache entry fails verification. HTTPS requests to these hosts are tunnelled, never cached.
+deb.debian.org
+security.debian.org
+archive.ubuntu.com
+security.ubuntu.com

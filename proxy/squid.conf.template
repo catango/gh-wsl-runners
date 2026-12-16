@@ -47,6 +47,11 @@ acl cache_hosts dstdomain "/etc/squid/allowlist/hosts.txt"
 acl has_auth req_header Authorization .
 cache deny has_auth
 cache allow cache_hosts
+# Package mirrors over plain HTTP (apt). The list is baked into the image: no TLS is involved, so no CA
+# constraint limits it, and a change must go through review and a new image.
+acl plain_http proto HTTP
+acl http_cache_hosts dstdomain "/etc/squid/http-cache-hosts.txt"
+cache allow plain_http http_cache_hosts
 cache deny all
 
 # GitHub release assets use signed, changing query strings: key them by path only.
@@ -60,8 +65,15 @@ cache_mem 256 MB
 maximum_object_size 4 GB
 cache_dir aufs /var/spool/squid ${PROXY_CACHE_MB} 16 256
 
+# Files addressed by their hash never change (this must come before the /dists/ rule, which they match too).
+refresh_pattern -i /by-hash/ 10080 100% 525600 override-expire
+# apt metadata: the mirrors send explicit freshness for shared caches (Debian max-age=120, Ubuntu s-maxage=3300), which
+# Squid honours. Without such a header the object is revalidated every time (a conditional request, usually a 304):
+# a stale InRelease next to a newer Packages file makes apt fail with a hash sum mismatch. apt itself asks for a
+# revalidation with Cache-Control: max-age=0, which Squid also honours (no ignore-reload here).
+refresh_pattern -i /dists/ 0 0% 0
 # Versioned archives are immutable: keep them up to a year without revalidation.
-refresh_pattern -i \.(tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|zip|7z|whl|jar|pom|crate|msi|pkg)$ 10080 100% 525600 override-expire ignore-reload
+refresh_pattern -i \.(tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|zip|7z|whl|jar|pom|crate|msi|pkg|deb|udeb)$ 10080 100% 525600 override-expire ignore-reload
 # GitHub release assets (no file extension in the URL path)
 refresh_pattern -i ^https?://(release-assets|objects)\.githubusercontent\.com/ 10080 100% 525600 override-expire ignore-reload
 # Everything else (e.g. npm metadata): honour upstream freshness

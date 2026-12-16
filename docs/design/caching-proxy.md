@@ -78,6 +78,22 @@ tracks progress). Reviewed drafts: `proxy/squid.conf.template`, `proxy/allowlist
     --force` stands in for the 24 hours. The `mise` scenario brings its own pinned, checksum-verified
     mise release because the runner image has no mise.
 
+15. Plain-HTTP caching of apt mirrors (decided after step 5). The first day of real traffic showed that the
+    largest download volume was plain-HTTP `apt` from `deb.debian.org` (1221 of 1260 requests and 691 MiB
+    in 30 minutes), which the proxy passed through uncached. Squid now also caches `GET`/`HEAD` over plain
+    HTTP for the hosts in `proxy/allowlist/http-hosts.txt` (`deb.debian.org`, `security.debian.org`,
+    `archive.ubuntu.com`, `security.ubuntu.com`). That list is **baked into the proxy image**, not mounted
+    from the host: no TLS is decrypted for these hosts, so no CA constraint limits it, and a change must go
+    through review and a new, digest-pinned image (the entrypoint validates it like the allowlist). apt
+    verifies the signed metadata and the package hashes itself, so a poisoned entry fails verification;
+    requests with `Authorization` are still never cached, and HTTPS to these hosts is tunnelled. Freshness:
+    `.deb` and `.udeb` files are immutable (same rule as the other archives), `by-hash` files never change,
+    and metadata under `dists/` follows the mirror's own `max-age` or `s-maxage` (Debian 120 s, Ubuntu 55
+    min) and is revalidated every time when the response carries none; apt's own `Cache-Control: max-age=0`
+    reloads revalidate (no `ignore-reload`; `override-expire` does not force a revalidation against an
+    explicit expiry, which the smoke test showed). The cache has one disk and LRU replacement, so a busy apt
+    workload can evict tool binaries earlier; `proxy-stats.sh` shows the volume per host.
+
 ## Goal
 
 Cut the internet download volume of runner jobs by caching immutable public artifacts
@@ -91,6 +107,7 @@ public hosts are stored, keyed by URL.
 | Class | Hosts | Path | Cached |
 |---|---|---|---|
 | Intercept + cache | `proxy/allowlist/hosts.txt` | Via proxy, TLS decrypted with the local CA | Yes (GET/HEAD) |
+| Plain-HTTP cache | `proxy/allowlist/http-hosts.txt` (apt mirrors), baked into the image | Via proxy, port 80, no TLS involved | Yes (GET/HEAD) |
 | Tunnel | Everything else | Via proxy, `CONNECT` spliced, never decrypted | No |
 | Bypass | GitHub control plane, Actions storage, ghcr.io | `NO_PROXY`, direct | No |
 
