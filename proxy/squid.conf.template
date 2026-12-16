@@ -1,0 +1,72 @@
+# Rendered by the proxy entrypoint into /run/squid/squid.conf.
+# Placeholders: ${PROXY_CACHE_MB}
+# Mounted at runtime: /etc/squid/ca (active CA key + cert, read-only),
+#                     /etc/squid/allowlist/hosts.txt (read-only).
+
+# --- Listener and certificate generation ---------------------------------------------------
+http_port 3128 ssl-bump tls-cert=/etc/squid/ca/ca.pem tls-key=/etc/squid/ca/ca.key generate-host-certificates=on dynamic_cert_mem_cache_size=16MB
+sslcrtd_program /usr/lib/squid/security_file_certgen -s /var/lib/squid/ssl_db -M 16MB
+sslcrtd_children 4 startup=1 idle=1
+
+# --- Access control ----------------------------------------------------------------------------
+# Methods are not restricted: publishing (e.g. npm publish) must keep working.
+# Squid only caches GET/HEAD responses anyway.
+acl runners src 172.31.0.0/24
+acl SSL_ports port 443
+acl Safe_ports port 80 443
+acl CONNECT method CONNECT
+
+http_access deny !Safe_ports
+http_access deny CONNECT !SSL_ports
+http_access allow localhost manager
+http_access deny manager
+http_access allow runners
+http_access deny all
+
+# --- Selective TLS interception ------------------------------------------------------------
+# Decrypt only allowlisted hosts; tunnel everything else untouched.
+acl step1 at_step SslBump1
+acl bump_hosts ssl::server_name "/etc/squid/allowlist/hosts.txt"
+ssl_bump peek step1
+ssl_bump bump bump_hosts
+ssl_bump splice all
+# Upstream certificates are always verified: never add "sslproxy_cert_error allow".
+
+# --- Caching -----------------------------------------------------------------------------------
+acl cache_hosts dstdomain "/etc/squid/allowlist/hosts.txt"
+# Allowlisted hosts can also serve private content (private npm packages): a request that carries
+# credentials is neither answered from the cache nor stored, whatever the upstream cache headers say.
+acl has_auth req_header Authorization .
+cache deny has_auth
+cache allow cache_hosts
+cache deny all
+
+# GitHub release assets use signed, changing query strings: key them by path only.
+acl release_assets dstdomain release-assets.githubusercontent.com objects.githubusercontent.com
+store_id_program /usr/local/lib/squid/storeid-github-assets
+store_id_children 2 startup=1 idle=1 concurrency=0
+store_id_access allow release_assets
+store_id_access deny all
+
+cache_mem 256 MB
+maximum_object_size 4 GB
+cache_dir aufs /var/spool/squid ${PROXY_CACHE_MB} 16 256
+
+# Versioned archives are immutable: keep them up to a year without revalidation.
+refresh_pattern -i \.(tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|zip|7z|whl|jar|pom|crate|msi|pkg)$ 10080 100% 525600 override-expire ignore-reload
+# GitHub release assets (no file extension in the URL path)
+refresh_pattern -i ^https?://(release-assets|objects)\.githubusercontent\.com/ 10080 100% 525600 override-expire ignore-reload
+# Everything else (e.g. npm metadata): honour upstream freshness
+refresh_pattern . 0 20% 4320
+
+# --- Hygiene -------------------------------------------------------------------------------------
+via off
+forwarded_for delete
+# The ICMP pinger needs raw sockets, which the container does not have (and Squid does not need).
+pinger_enable off
+httpd_suppress_version_string on
+access_log stdio:/dev/stdout
+cache_log stdio:/dev/stderr
+cache_store_log none
+pid_filename /run/squid/squid.pid
+coredump_dir /var/spool/squid

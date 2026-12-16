@@ -83,11 +83,12 @@ lint_units() {
     /etc/systemd/system/runners-prune.timer
 }
 
-# Unit tests of the slot scripts and the mirror and prune scripts (stubbed curl, docker and
+# Unit tests of the slot scripts, the mirror and prune scripts and the proxy scripts (stubbed curl, docker and
 # systemctl; no network, no Docker).
 lint_test() {
   scripts/test-slots.sh
   scripts/test-host.sh
+  scripts/test-proxy.sh
 }
 
 lint_docker() {
