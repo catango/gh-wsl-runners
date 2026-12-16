@@ -374,6 +374,26 @@ pr PROXY_IMAGE="$PROXY_REF" PROXY_CACHE_MB=1234 PROXY_ADDR=172.31.0.1:3129
 ARGS=$(tr '\n' ' ' <"$argv")
 check 'PROXY_CACHE_MB is passed on' has_args '-e PROXY_CACHE_MB=1234'
 check 'PROXY_ADDR sets the published host port' has_args '-p 172.31.0.1:3129:3128'
+reset
+pr PROXY_IMAGE="$PROXY_REF" PROXY_ADDR=172.31.0.1:3129 PROXY_CONTAINER_NAME=gh-accept-rot-proxy PROXY_CACHE_VOLUME=gh-accept-rot-cache PROXY_SSLDB_VOLUME=gh-accept-rot-ssldb
+ARGS=$(tr '\n' ' ' <"$argv")
+check 'a second instance: its own container name' has_args '--rm --name gh-accept-rot-proxy'
+check 'and its own volumes, never the live proxy volumes' has_args '-v gh-accept-rot-cache:/var/spool/squid -v gh-accept-rot-ssldb:/var/lib/squid/ssl_db'
+check 'the live volumes are not used by it' bash -c "! grep -qx -- 'squid-cache:/var/spool/squid' '$argv'"
+for bad in 'a b' '-x' '../x' 'x;y' ''; do
+  reset
+  pr PROXY_IMAGE="$PROXY_REF" PROXY_CONTAINER_NAME="$bad"
+  # an empty value falls back to the default (the unit never sets it)
+  if [[ -z $bad ]]; then
+    check "an empty PROXY_CONTAINER_NAME means the default" bash -c "[[ $rc == 0 ]]"
+  else
+    check "PROXY_CONTAINER_NAME '$bad' is refused (78)" bash -c "[[ $rc == 78 ]] && ! grep -q '^run' '$LOG/docker.calls' 2>/dev/null"
+  fi
+done
+reset
+pr PROXY_IMAGE="$PROXY_REF" PROXY_SSLDB_VOLUME='bad name'
+check 'a bad volume name is refused (78)' bash -c "[[ $rc == 78 ]] && ! grep -q '^run' '$LOG/docker.calls' 2>/dev/null"
+
 
 # --- install.sh configure_proxy ---------------------------------------------------------------
 echo 'install.sh (configure_proxy and the disk warning, with stub systemctl, docker and df)'

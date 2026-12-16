@@ -12,11 +12,18 @@
 #   that generation's hosts.txt, read-only   the hosts its CA permits, which are the hosts Squid decrypts
 # No Docker socket, no host network, no capabilities.
 #
+# Optional: PROXY_CONTAINER_NAME, PROXY_CACHE_VOLUME, PROXY_SSLDB_VOLUME (defaults runners-proxy, squid-cache,
+# squid-ssldb) and PROXY_CA_BASE. Only the rotation rehearsal sets them.
+#
 # Exit codes: 78 for configuration errors (the unit does not restart on those), otherwise whatever
 # `docker run` returns.
 set -euo pipefail
 
-NAME=runners-proxy
+# The names below can be overridden for a throwaway second instance (the rotation rehearsal of
+# scripts/accept-phase7.sh): its own container and volumes, never the live proxy's.
+NAME=${PROXY_CONTAINER_NAME:-runners-proxy}
+CACHE_VOLUME=${PROXY_CACHE_VOLUME:-squid-cache}
+SSLDB_VOLUME=${PROXY_SSLDB_VOLUME:-squid-ssldb}
 CA_BASE=${PROXY_CA_BASE:-/etc/gh-runners/proxy-ca}
 # The `proxy` user and group inside the image (the Dockerfile asserts the UID at build time). The CA
 # key is root:13 0640, so the group matters as much as the user.
@@ -39,6 +46,9 @@ cache_mb=${PROXY_CACHE_MB:-40000}
 [[ $addr =~ ^172\.31\.0\.[0-9]{1,3}:[0-9]{1,5}$ ]] \
   || die_config "PROXY_ADDR must be 172.31.0.<n>:<port> on the runner daemon's docker0, got: $addr"
 [[ $cache_mb =~ ^[1-9][0-9]{2,}$ ]] || die_config "PROXY_CACHE_MB must be a number of at least 100, got: $cache_mb"
+for n in "$NAME" "$CACHE_VOLUME" "$SSLDB_VOLUME"; do
+  [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die_config "not a valid container or volume name: $n"
+done
 
 # One generation for both mounts, resolved once, so the key and the allowlist always belong together.
 gen=$(readlink -f "$CA_BASE/active" 2>/dev/null || true)
@@ -56,8 +66,8 @@ exec docker run --rm --name "$NAME" \
   --memory 1g --pids-limit 256 \
   --tmpfs "/run/squid:uid=${CONTAINER_USER%%:*}" \
   -e "PROXY_CACHE_MB=$cache_mb" \
-  -v squid-cache:/var/spool/squid \
-  -v squid-ssldb:/var/lib/squid/ssl_db \
+  -v "$CACHE_VOLUME:/var/spool/squid" \
+  -v "$SSLDB_VOLUME:/var/lib/squid/ssl_db" \
   -v "$gen:/etc/squid/ca:ro" \
   -v "$gen/hosts.txt:/etc/squid/allowlist/hosts.txt:ro" \
   -p "$addr:3128" \

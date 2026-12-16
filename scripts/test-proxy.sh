@@ -624,6 +624,66 @@ okif 'the CA key and the request are not in anything the helper printed on a fai
 { printf 'new_certificate 70000 host=nodejs.org\n'; head -c 70000 /dev/zero | tr '\0' a; printf '\n'; } >"$LD/in"
 lh
 okif 'a body over the size limit is refused before it is read (exit 1, no reply)' '[[ $rc == 1 && ! -s $LD/out ]] && grep -q "over the limit" "$LD/err"'
+# --- proxy/proxy-stats.sh ----------------------------------------------------------------------
+echo 'proxy/proxy-stats.sh (log lines in Squid native format, from a file or standard input)'
+STATS=$ROOT/proxy/proxy-stats.sh
+SD=$T/stats; mkdir -p "$SD"
+C=172.31.0.3
+{
+  printf '1797448800.100 10 %s NONE_NONE/200 0 CONNECT nodejs.org:443 - HIER_NONE/- -\n' "$C"
+  printf '1797448800.200 100 %s TCP_MISS/200 1000 GET https://nodejs.org/dist/a.tar.xz?sig=SECRETSIG - HIER_DIRECT/1.2.3.4 application/x\n' "$C"
+  printf '1797448801.200 5 %s TCP_MEM_HIT/200 1000 GET https://nodejs.org/dist/a.tar.xz?sig=SECRETSIG - HIER_NONE/- application/x\n' "$C"
+  printf '1797448802.200 5 %s TCP_HIT/200 500 GET https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz - HIER_NONE/- application/x\n' "$C"
+  printf '1797448802.300 30 %s TCP_REFRESH_UNMODIFIED/304 300 GET https://registry.npmjs.org/left-pad - HIER_DIRECT/1.2.3.4 -\n' "$C"
+  printf '1797448802.400 30 %s TCP_REFRESH_MODIFIED/200 700 GET https://registry.npmjs.org/other - HIER_DIRECT/1.2.3.4 -\n' "$C"
+  printf '1797448803.000 30 %s TCP_MISS/503 400 GET https://proxy.golang.org/x - HIER_DIRECT/1.2.3.4 -\n' "$C"
+  printf '1797448804.000 0 %s TCP_DENIED/403 3354 GET http://example.com:8080/ - HIER_NONE/- text/html\n' "$C"
+  printf '1797448804.100 3 %s TCP_DENIED/200 0 CONNECT example.com:8443 - HIER_NONE/- -\n' "$C"
+  printf '1797448805.000 57 %s TCP_TUNNEL/200 6504 CONNECT Example.COM:443 - HIER_DIRECT/1.2.3.4 -\n' "$C"
+  printf '1797448805.100 57 %s TCP_TUNNEL/200 1000 CONNECT private.internal.example:443 - HIER_DIRECT/10.9.9.9 -\n' "$C"
+  printf '1797448806.000 9 %s TCP_HIT_ABORTED/200 100 GET https://nodejs.org/x - HIER_NONE/- -\n' "$C"
+  printf 'sslcrtd-leaf: issued a certificate for nodejs.org\n'
+  printf '2026/12/16 19:20:19| WARNING: use of override-expire violates HTTP\n'
+  printf '    Took 0.03 seconds (0.00 objects/sec).\n'
+  printf '1797448807.000 1 %s TCP_MISS/200 notanumber GET https://x.example/ - - -\n' "$C"
+  printf '1797448807.000 1 %s TCP_MISS/200\n' "$C"
+} >"$SD/log"
+kv() { "$STATS" --file "$SD/log" --kv | grep "^$1=" | cut -d= -f2; }
+rep() { "$STATS" --file "$SD/log" "$@"; }
+
+check 'requests: every decrypted or plain request, not CONNECT or other lines' bash -c "[[ \$('$STATS' --file '$SD/log' --kv | grep '^requests=') == requests=8 ]]"
+check 'hits: TCP_MEM_HIT, TCP_HIT, TCP_REFRESH_UNMODIFIED and an aborted hit' bash -c "[[ \$('$STATS' --file '$SD/log' --kv | grep '^hits=') == hits=4 ]]"
+check 'misses: TCP_MISS, TCP_REFRESH_MODIFIED and a 503' bash -c "[[ \$('$STATS' --file '$SD/log' --kv | grep '^misses=') == misses=3 ]]"
+check 'refused requests are counted apart from misses' bash -c "[[ \$('$STATS' --file '$SD/log' --kv | grep '^refused=') == refused=1 ]]"
+check 'a 5xx miss is counted as a server error' bash -c "[[ \$('$STATS' --file '$SD/log' --kv | grep '^errors=') == errors=1 ]]"
+check 'bytes to clients and bytes served from the cache' bash -c "o=\$('$STATS' --file '$SD/log' --kv); grep -qx bytes=7354 <<<\"\$o\" && grep -qx bytes_hit=1900 <<<\"\$o\""
+check 'tunnelled connections and their bytes' bash -c "o=\$('$STATS' --file '$SD/log' --kv); grep -qx tunnelled=2 <<<\"\$o\" && grep -qx tunnelled_bytes=7504 <<<\"\$o\""
+check 'a CONNECT that was decrypted is an intercepted connection, a refused one is refused' bash -c "o=\$('$STATS' --file '$SD/log' --kv); grep -qx intercepted=1 <<<\"\$o\" && grep -qx refused_connect=1 <<<\"\$o\""
+check 'standard input works like a file' bash -c "[[ \$('$STATS' --file - --kv <'$SD/log' | grep '^requests=') == requests=8 ]]"
+check 'the report shows the hit ratio of the cacheable requests (4 of 7)' bash -c "'$STATS' --file '$SD/log' | grep -q '57.1 % of 7 cacheable'"
+check 'the host table lists nodejs.org with 3 requests, 2 hits' bash -c "'$STATS' --file '$SD/log' | grep -qE '^ +nodejs\.org +3 +2 '"
+check 'hosts are sorted by bytes (nodejs.org before registry.npmjs.org)' bash -c "[[ \$('$STATS' --file '$SD/log' | grep -nE '^ +(nodejs\.org|registry\.npmjs\.org) ' | head -n1) == *nodejs.org* ]]"
+check '--top 1 lists one host' bash -c "[[ \$('$STATS' --file '$SD/log' --top 1 | awk '/^  host / { t = 1; next } t && /^\$/ { exit } t { n++ } END { print n }') == 1 ]]"
+check 'a query string or a path never appears in the report' bash -c "! '$STATS' --file '$SD/log' --tunnelled | grep -qE 'SECRETSIG|a\.tar\.xz|left-pad'"
+check 'tunnelled hosts are not listed without --tunnelled' bash -c "! '$STATS' --file '$SD/log' | grep -q 'private.internal.example'"
+check 'with --tunnelled they are listed, host names lower-cased' bash -c "'$STATS' --file '$SD/log' --tunnelled | grep -q 'private.internal.example' && '$STATS' --file '$SD/log' --tunnelled | grep -qE '^ +example\.com +1 '"
+: >"$SD/empty"
+check 'an empty log: all counters zero, and the report says so' bash -c "[[ \$('$STATS' --file '$SD/empty' --kv | grep '^requests=') == requests=0 ]] && '$STATS' --file '$SD/empty' | grep -q 'No access log lines'"
+check 'a log with only Squid messages counts nothing' bash -c "printf 'proxy: starting squid\n2026/12/16 19:20:19| WARNING: x\n' | '$STATS' --file - --kv | grep -qx requests=0"
+check 'a bad --top is refused (exit 2)' bash -c "'$STATS' --file '$SD/log' --top x 2>/dev/null; [[ \$? == 2 ]]"
+check 'an unknown argument is refused (exit 2)' bash -c "'$STATS' --bogus 2>/dev/null; [[ \$? == 2 ]]"
+check 'a missing file is an error' bash -c "! '$STATS' --file '$SD/nothing' >/dev/null 2>&1"
+
+# The journal path, with a stub journalctl: the unit, the window and the output format are what the script asks for.
+mkdir -p "$SD/bin"
+cat >"$SD/bin/journalctl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >"$SD/jargs"
+cat "$SD/log"
+STUB
+chmod +x "$SD/bin/journalctl"
+check 'the journal is read for runners-proxy.service with the default window of 24 hours' bash -c "PATH='$SD/bin':\$PATH '$STATS' --kv | grep -qx requests=8 && grep -q -- '-u runners-proxy.service' '$SD/jargs' && grep -q -- '--since 24 hours ago' '$SD/jargs' && grep -q -- '-o cat' '$SD/jargs'"
+check '--since and --until are passed on' bash -c "PATH='$SD/bin':\$PATH '$STATS' --kv --since '2 hours ago' --until '1 hour ago' >/dev/null && grep -q -- '--since 2 hours ago --until 1 hour ago' '$SD/jargs'"
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
