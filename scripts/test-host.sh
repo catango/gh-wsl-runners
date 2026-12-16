@@ -23,7 +23,11 @@ cat >"$STUBS/docker" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG/docker.calls"
 case "${1:-} ${2:-}" in
-  'info '*) exit "${DOCKER_INFO_RC:-0}" ;;
+  'info '*)
+    # `docker info --format '{{.DockerRootDir}}'` is how install.sh finds the runner daemon's data root
+    [[ $* != *DockerRootDir* ]] || echo "$STUB_LOG/dockerroot"
+    exit "${DOCKER_INFO_RC:-0}"
+    ;;
   'image inspect')
     ref=${*: -1}
     awk -v r="$ref" '$1 == r { print $2; found = 1 } END { exit !found }' "$STUB_LOG/inspect.map" 2>/dev/null
@@ -32,7 +36,13 @@ case "${1:-} ${2:-}" in
   'image rm')
     ! grep -qxF "${3:-}" "$STUB_LOG/busy.list" 2>/dev/null
     ;;
-  'inspect '*) cat "$STUB_LOG/mirror.image" 2>/dev/null ;;
+  'inspect '*)
+    if [[ " $* " == *' runners-proxy '* ]]; then
+      cat "$STUB_LOG/proxy.image" 2>/dev/null
+    else
+      cat "$STUB_LOG/mirror.image" 2>/dev/null
+    fi
+    ;;
   'run '*) printf '%s\n' "$@" >"$STUB_LOG/docker.run.argv" ;;
   *) exit 0 ;;
 esac
@@ -49,7 +59,16 @@ case ${1:-} in
   *) exit 0 ;;
 esac
 EOF
-chmod +x "$STUBS/docker" "$STUBS/systemctl"
+# df: answers with STUB_DF_AVAIL_KB free space when that is set, otherwise the real df
+cat >"$STUBS/df" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n ${STUB_DF_AVAIL_KB:-} ]]; then
+  printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/stub 999999999 1 %s 1%% /\n' "$STUB_DF_AVAIL_KB"
+else
+  exec /bin/df "$@"
+fi
+EOF
+chmod +x "$STUBS/docker" "$STUBS/systemctl" "$STUBS/df"
 
 # --- harness ----------------------------------------------------------------------------------
 PASS=0 FAIL=0 rc=0 out=''
@@ -271,6 +290,159 @@ printf 'nodejs.org\nlocal.example.org\n' >"$T/etc/proxy/hosts.txt"
 run pa
 check 'a local allowlist is never overwritten' bash -c "grep -qx local.example.org '$T/etc/proxy/hosts.txt'"
 check 'but the difference is announced' out_has 'differs from proxy/allowlist/hosts.txt'
+
+# --- host/runners-proxy.sh --------------------------------------------------------------------
+echo 'host/runners-proxy.sh'
+PROXY=$ROOT/host/runners-proxy.sh
+PROXY_REF=ghcr.io/o/runner-proxy:2026.12.16@sha256:$(printf '%064d' 9)
+CAB=$T/proxy-ca-run
+# make_ca MODE: an active CA generation with a key of the given file mode
+make_ca() {
+  rm -rf "$CAB"
+  mkdir -p "$CAB/gen/abc123"
+  : >"$CAB/gen/abc123/ca.pem"
+  : >"$CAB/gen/abc123/ca.key"
+  printf 'nodejs.org\n' >"$CAB/gen/abc123/hosts.txt"
+  chmod "${1:-640}" "$CAB/gen/abc123/ca.key"
+  ln -s gen/abc123 "$CAB/active"
+}
+pr() { run env "$@" PROXY_CA_BASE="$CAB" "$PROXY"; }
+GEN=$(readlink -f "$CAB/gen/abc123" 2>/dev/null || echo "$CAB/gen/abc123")
+make_ca
+GEN=$(readlink -f "$CAB/active")
+reset
+pr -u PROXY_IMAGE
+check 'no PROXY_IMAGE: exit 78 and no container' bash -c "[[ $rc == 78 ]] && ! grep -q '^run' '$LOG/docker.calls' 2>/dev/null"
+reset
+pr PROXY_IMAGE=ghcr.io/o/runner-proxy:2026.12.16
+check 'an image without a digest is refused (78), saying it must be pinned' bash -c "[[ $rc == 78 ]]"
+check 'with the reason' out_has 'pinned by digest'
+for addr in 0.0.0.0:3128 127.0.0.1:3128 192.168.1.5:3128 localhost:3128 172.31.1.1:3128 172.31.0.1; do
+  reset
+  pr PROXY_IMAGE="$PROXY_REF" PROXY_ADDR="$addr"
+  check "PROXY_ADDR '$addr' is refused (78)" bash -c "[[ $rc == 78 ]] && ! grep -q '^run' '$LOG/docker.calls' 2>/dev/null"
+done
+for mb in 99 abc 0 -5 10.5; do
+  reset
+  pr PROXY_IMAGE="$PROXY_REF" PROXY_CACHE_MB="$mb"
+  check "PROXY_CACHE_MB '$mb' is refused (78)" bash -c "[[ $rc == 78 ]]"
+done
+reset
+rm "$CAB/active"
+pr PROXY_IMAGE="$PROXY_REF"
+check 'no active CA is refused (78)' bash -c "[[ $rc == 78 ]] && ! grep -q '^run' '$LOG/docker.calls' 2>/dev/null"
+check 'and says how to get one' out_has 'runners-proxy-ca.sh'
+for missing in ca.pem ca.key hosts.txt; do
+  make_ca
+  rm "$CAB/gen/abc123/$missing"
+  reset
+  pr PROXY_IMAGE="$PROXY_REF"
+  check "an active CA without $missing is refused (78)" bash -c "[[ $rc == 78 ]]"
+done
+make_ca 644
+reset
+pr PROXY_IMAGE="$PROXY_REF"
+check 'a CA key that others can read is refused (78)' bash -c "[[ $rc == 78 ]] && ! grep -q '^run' '$LOG/docker.calls' 2>/dev/null"
+make_ca 600
+reset
+pr PROXY_IMAGE="$PROXY_REF"
+check 'a CA key readable by the owner only is accepted' bash -c "[[ $rc == 0 ]]"
+make_ca
+GEN=$(readlink -f "$CAB/active")
+reset
+pr PROXY_IMAGE="$PROXY_REF"
+argv=$LOG/docker.run.argv
+ARGS=$(tr '\n' ' ' <"$argv" 2>/dev/null || true)
+has_args() { [[ $ARGS == *" $1 "* ]]; }
+check 'a pinned image with an active CA starts the container' bash -c "[[ $rc == 0 ]]"
+check 'it is named runners-proxy and removed on exit' has_args '--rm --name runners-proxy'
+check 'it runs as UID and GID 13 (the CA key is root:13 0640)' has_args '--user 13:13'
+check 'with a read-only root filesystem' has_args '--read-only'
+check 'no capabilities and no new privileges' has_args '--cap-drop ALL --security-opt no-new-privileges'
+check 'memory 1g and 256 processes at most' has_args '--memory 1g --pids-limit 256'
+check 'a tmpfs for /run/squid owned by the proxy user' has_args '--tmpfs /run/squid:uid=13'
+check 'the cache size is passed on (default 40000)' has_args '-e PROXY_CACHE_MB=40000'
+check 'the cache and certificate volumes are named volumes' has_args '-v squid-cache:/var/spool/squid -v squid-ssldb:/var/lib/squid/ssl_db'
+check 'the active CA generation is mounted read-only' has_args "-v $GEN:/etc/squid/ca:ro"
+check 'its allowlist snapshot is the proxy allowlist, read-only' has_args "-v $GEN/hosts.txt:/etc/squid/allowlist/hosts.txt:ro"
+check 'published on the docker0 address only' has_args '-p 172.31.0.1:3128:3128'
+check 'the pinned image is the last argument' test "$(tail -n 1 "$argv")" = "$PROXY_REF"
+check 'there are exactly four mounts' bash -c "[[ \$(grep -cx -- '-v' '$argv') == 4 ]]"
+check 'no Docker socket, host network, privileged mode or added capability' bash -c "! grep -qE '^(--network|--net|--pid|--ipc|--uts|--privileged|--cap-add|--device)(=|$)|docker.sock' '$argv'"
+reset
+pr PROXY_IMAGE="$PROXY_REF" PROXY_CACHE_MB=1234 PROXY_ADDR=172.31.0.1:3129
+ARGS=$(tr '\n' ' ' <"$argv")
+check 'PROXY_CACHE_MB is passed on' has_args '-e PROXY_CACHE_MB=1234'
+check 'PROXY_ADDR sets the published host port' has_args '-p 172.31.0.1:3129:3128'
+
+# --- install.sh configure_proxy ---------------------------------------------------------------
+echo 'install.sh (configure_proxy and the disk warning, with stub systemctl, docker and df)'
+mkdir -p "$LOG"
+cpx() {
+  (
+    . "$ROOT/install.sh"
+    RUNNERS_ENV=$T/runners.env PROXY_UNIT_CHANGED=${CHANGED:-0} PROXY_CA_BASE=$T/proxy-ca-inst
+    configure_proxy
+  )
+}
+proxy_started() { grep -qx 'start runners-proxy.service' "$LOG/systemctl.calls" 2>/dev/null; }
+proxy_restarted() { grep -qx 'restart runners-proxy.service' "$LOG/systemctl.calls" 2>/dev/null; }
+proxy_enabled() { grep -qx 'enable runners-proxy.service' "$LOG/systemctl.calls" 2>/dev/null; }
+no_proxy_calls() { ! grep -q 'runners-proxy' "$LOG/systemctl.calls" 2>/dev/null; }
+rm -rf "$T/proxy-ca-inst"
+mkdir -p "$T/proxy-ca-inst/gen/x"
+ln -s gen/x "$T/proxy-ca-inst/active"
+reset; rm -f "$T/runners.env"
+run cpx
+check 'without runners.env the proxy stays disabled' bash -c "[[ $rc == 0 ]]"
+check 'and nothing is started' no_proxy_calls
+reset; mconf GITHUB_OWNER=o
+run cpx
+check 'PROXY_IMAGE unset: not enabled, not started, and it says so' bash -c "[[ $rc == 0 ]]"
+check 'and nothing is started for it' no_proxy_calls
+check 'with the reason' out_has 'PROXY_IMAGE is not set'
+reset; mconf "PROXY_IMAGE=ghcr.io/o/runner-proxy:2026.12.16"
+run cpx
+check 'an unpinned PROXY_IMAGE keeps the proxy disabled' no_proxy_calls
+check 'and says it must be pinned' out_has 'pinned'
+rm "$T/proxy-ca-inst/active"
+reset; mconf "PROXY_IMAGE=$PROXY_REF"
+run cpx
+check 'no active CA: the proxy stays disabled and nothing is started' no_proxy_calls
+check 'and the message points to the CA script' out_has 'runners-proxy-ca.sh'
+ln -s gen/x "$T/proxy-ca-inst/active"
+for mb in 50 abc; do
+  reset; mconf "PROXY_IMAGE=$PROXY_REF" "PROXY_CACHE_MB=$mb"
+  run cpx
+  check "an invalid PROXY_CACHE_MB '$mb' keeps the proxy disabled" bash -c "[[ $rc == 0 ]] && ! grep -q 'runners-proxy' '$LOG/systemctl.calls' 2>/dev/null"
+done
+reset; mconf "PROXY_IMAGE=$PROXY_REF"
+run cpx
+check 'a pinned PROXY_IMAGE and an active CA enable and start the proxy' bash -c "$(declare -f proxy_enabled proxy_started); LOG='$LOG'; proxy_enabled && proxy_started"
+reset; mconf "PROXY_IMAGE=\"$PROXY_REF\""
+run cpx
+check 'quotes around the value are accepted' bash -c "$(declare -f proxy_started); LOG='$LOG'; proxy_started"
+reset; mconf "PROXY_IMAGE=$PROXY_REF"; echo active >"$LOG/state.runners-proxy.service"; printf '%s\n' "$PROXY_REF" >"$LOG/proxy.image"
+run cpx
+check 'a running proxy with the same image is left alone' bash -c "$(declare -f proxy_started proxy_restarted); LOG='$LOG'; ! proxy_started && ! proxy_restarted"
+reset; mconf "PROXY_IMAGE=$PROXY_REF"; echo active >"$LOG/state.runners-proxy.service"; printf 'ghcr.io/o/runner-proxy:2026.12.09@sha256:%s\n' "$OTHER" >"$LOG/proxy.image"
+run cpx
+check 'a running proxy with another image is restarted' bash -c "$(declare -f proxy_restarted); LOG='$LOG'; proxy_restarted"
+reset; mconf "PROXY_IMAGE=$PROXY_REF"; echo active >"$LOG/state.runners-proxy.service"; printf '%s\n' "$PROXY_REF" >"$LOG/proxy.image"
+CHANGED=1 run cpx
+check 'a changed unit restarts the running proxy and reloads systemd' bash -c "$(declare -f proxy_restarted); LOG='$LOG'; proxy_restarted && grep -qx daemon-reload '$LOG/systemctl.calls'"
+unset CHANGED
+reset; mconf "PROXY_IMAGE=$PROXY_REF" PROXY_CACHE_MB=1000
+STUB_DF_AVAIL_KB=$((1199 * 1024)) run cpx
+check 'free space below cache + 20 % warns' out_has 'warning: 1199 MB free'
+check 'the warning names the setting' out_has 'PROXY_CACHE_MB=1000'
+check 'a warning does not stop the proxy' bash -c "$(declare -f proxy_started); LOG='$LOG'; [[ $rc == 0 ]] && proxy_started"
+reset; mconf "PROXY_IMAGE=$PROXY_REF" PROXY_CACHE_MB=1000
+STUB_DF_AVAIL_KB=$((1200 * 1024)) run cpx
+check 'exactly cache + 20 % free does not warn' bash -c "! grep -q warning <<<\"$out\""
+reset; mconf "PROXY_IMAGE=$PROXY_REF"
+STUB_DF_AVAIL_KB=$((30000 * 1024)) run cpx
+check 'the default cache size is 40000 MB: 30000 MB free warns' out_has 'wants 48000 MB'
 
 # --- host/bootstrap-distro.sh (config files, systemd wait, deploy) ------------------------------
 echo 'host/bootstrap-distro.sh (install-env, install-key, wait-systemd, deploy)'

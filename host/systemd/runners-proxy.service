@@ -1,0 +1,30 @@
+[Unit]
+Description=Caching proxy (Squid) on the runner daemon
+# docker.service is the runner daemon (inside the runners network namespace). Requires= also
+# restarts the proxy when the daemon restarts, which stops its container anyway.
+# The slots do not depend on this unit: without the proxy their jobs run uncached (degraded mode).
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+# PROXY_IMAGE (pinned by digest), PROXY_ADDR and PROXY_CACHE_MB come from here. systemd
+# EnvironmentFile does not allow trailing comments.
+EnvironmentFile=/etc/gh-runners/runners.env
+ExecStartPre=-/usr/bin/docker rm -f runners-proxy
+ExecStart=/usr/local/sbin/runners-proxy.sh
+ExecStopPost=-/usr/bin/docker rm -f runners-proxy
+Restart=always
+RestartSec=10
+# 78: PROXY_IMAGE missing or not pinned, bad PROXY_ADDR or PROXY_CACHE_MB, no active CA. Restarting
+# cannot fix that; install.sh (or runners-proxy-ca.sh) starts the unit again once it is fixed.
+RestartPreventExitStatus=78
+# The docker CLI exits 143 when a stop reaches the container: a normal stop.
+SuccessExitStatus=143
+# Squid waits up to 30 s for open connections when it shuts down.
+TimeoutStopSec=60
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
