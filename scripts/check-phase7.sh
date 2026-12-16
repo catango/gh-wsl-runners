@@ -618,9 +618,12 @@ service_behaviour() {
     show "$(grep -E 'Verify return code|verify error|^ *i:|CONNECT|HTTP/' <<<"$out" | head -n 6)"
   fi
 
-  out=$(s_client api.github.com)
+  # A GitHub host outside the allowlist. Not api.github.com: that one is in PROXY_NO_PROXY, so a connection to it
+  # in the proxy log means a job bypassed the bypass, and `check-phase7.sh stats` reports exactly that. A probe
+  # of ours would show up there as a false alarm (every client appears as 172.31.0.1, jobs and probes alike).
+  out=$(s_client raw.githubusercontent.com)
   issuer=$(grep -m1 '^ *i:' <<<"$out" || true)
-  if [[ -n $issuer ]] && ! grep -q 'gh-runners proxy CA' <<<"$issuer"; then pass 'api.github.com is not intercepted either'; else fail 'api.github.com got a certificate from the local CA'; fi
+  if [[ -n $issuer ]] && ! grep -q 'gh-runners proxy CA' <<<"$issuer"; then pass 'raw.githubusercontent.com (a GitHub host outside the allowlist) is not intercepted either'; else fail 'raw.githubusercontent.com got a certificate from the local CA'; fi
 
   # Two public requests that stay in the (disposable) cache, then two with a bogus Authorization header.
   start=$(date +%s)
