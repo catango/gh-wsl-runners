@@ -57,6 +57,17 @@ cat >"$STUBS/docker" <<'EOF'
 printf '%s\n' "$*" >>"$STUB_LOG/docker.calls"
 case ${1:-} in
   inspect) [[ -f $STUB_LOG/container-created ]] ;;
+  image)
+    # image inspect: prints the label value $STUB_IMAGE_LABEL; with STUB_PULL_NEEDED=1 the image is
+    # only "local" after a pull, and STUB_PULL_FAILS=1 makes the pull fail.
+    [[ ${2:-} == inspect ]] || exit 0
+    if [[ ${STUB_PULL_NEEDED:-0} == 1 && ! -f $STUB_LOG/image-pulled ]]; then exit 1; fi
+    printf '%s\n' "${STUB_IMAGE_LABEL:-}"
+    ;;
+  pull)
+    [[ ${STUB_PULL_FAILS:-0} != 1 ]] || exit 1
+    touch "$STUB_LOG/image-pulled"
+    ;;
   run)
     printf '%s\n' "$@" >"$STUB_LOG/docker.run.argv"
     env >"$STUB_LOG/docker.run.env"
@@ -73,7 +84,13 @@ case ${1:-} in
   *) exit 0 ;;
 esac
 EOF
-chmod +x "$STUBS/curl" "$STUBS/docker"
+cat >"$STUBS/nsenter" <<'EOF'
+#!/usr/bin/env bash
+# Stands for the probe inside the runners namespace: records argv, succeeds unless NSENTER_RC says otherwise.
+printf '%s\n' "$*" >>"$STUB_LOG/nsenter.calls"
+exit "${NSENTER_RC:-0}"
+EOF
+chmod +x "$STUBS/curl" "$STUBS/docker" "$STUBS/nsenter"
 
 openssl genrsa -out "$T/app.pem" 2048 2>/dev/null
 chmod 600 "$T/app.pem"
@@ -272,6 +289,96 @@ reset; set_env; happy_api; resp POST /app/installations/42/access_tokens 502
 run "$LIB/slot-run.sh" 1
 check 'an API outage exits 1 so systemd backs off' rc_is 1
 check 'and starts no container' lacks "$LOG/docker.calls" 'run '
+
+
+# --- slot-run.sh: caching proxy (Phase 7) -----------------------------------------------------
+echo 'slot-run.sh, proxy wiring'
+hasline() { grep -qxF -- "$2" "$1"; }       # hasline FILE LINE
+lacksline() { ! grep -qxF -- "$2" "$1" 2>/dev/null; }
+TRUST=$T/proxy-ca/trust
+mkdir -p "$TRUST"
+printf 'x\n' >"$TRUST/aaaaaaaaaaaa.crt"
+proxy_env() { # a host with the proxy switched on, the image labelled, a trust certificate present
+  set_env; happy_api
+  export PROXY_ENABLED=true PROXY_ADDR=172.31.0.1:3128 PROXY_CA_BASE=$T/proxy-ca
+  export PROXY_NO_PROXY=github.com,.github.com,ghcr.io RUNNERS_NETNS=/run/netns/test STUB_IMAGE_LABEL=1
+  unset NSENTER_RC STUB_PULL_NEEDED STUB_PULL_FAILS
+}
+proxy_clear() {
+  unset PROXY_ENABLED PROXY_ADDR PROXY_CA_BASE PROXY_NO_PROXY RUNNERS_NETNS STUB_IMAGE_LABEL \
+    NSENTER_RC STUB_PULL_NEEDED STUB_PULL_FAILS
+}
+no_proxy_args() { lacks "$argv" HTTPS_PROXY && lacks "$argv" proxy-trust && lacks "$argv" /run/proxy-trust && lacks "$argv" SSL_CERT_FILE; }
+degraded_ok() { # the job still starts, with no proxy arguments and a warning naming the reason
+  rc_is 0 && no_proxy_args && has "$argv" "$RUNNER_IMAGE" && grep -q 'caching proxy not used' <<<"$err" && grep -qF -- "$1" <<<"$err"
+}
+
+reset; set_env; happy_api; proxy_clear
+run "$LIB/slot-run.sh" 1
+check 'proxy off by default: no proxy arguments' no_proxy_args
+check 'proxy off by default: no probe, no image inspection, no warning' bash -c "test ! -e '$LOG/nsenter.calls' && ! grep -q 'image inspect' '$LOG/docker.calls' && ! grep -q 'proxy' <<<\"\$2\"" _ "$err"
+for v in false yes TRUE 1; do
+  reset; proxy_env; PROXY_ENABLED=$v run "$LIB/slot-run.sh" 1
+  check "PROXY_ENABLED=$v is not proxied mode" no_proxy_args
+done
+
+reset; proxy_env
+run "$LIB/slot-run.sh" 1
+check 'proxied mode: the job starts' rc_is 0
+check 'the trust directory is mounted read-only' hasline "$argv" "$TRUST:/run/proxy-trust:ro"
+for want in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+  check "$want points at the proxy" hasline "$argv" "$want=http://172.31.0.1:3128"
+done
+check 'NO_PROXY comes from PROXY_NO_PROXY' hasline "$argv" 'NO_PROXY=github.com,.github.com,ghcr.io'
+check 'no_proxy too' hasline "$argv" 'no_proxy=github.com,.github.com,ghcr.io'
+for want in SSL_CERT_FILE REQUESTS_CA_BUNDLE PIP_CERT CARGO_HTTP_CAINFO; do
+  check "$want is the system bundle" hasline "$argv" "$want=/etc/ssl/certs/ca-certificates.crt"
+done
+check 'NODE_EXTRA_CA_CERTS is the bundle of the mounted certificates' hasline "$argv" 'NODE_EXTRA_CA_CERTS=/etc/ssl/gh-runners-proxy-ca.pem'
+check 'the image is still the last argument' test "$(tail -n 1 "$argv")" = "$RUNNER_IMAGE"
+check 'the probe runs in the runners namespace' has "$LOG/nsenter.calls" '--net=/run/netns/test'
+check 'and connects to the proxy host and port' has "$LOG/nsenter.calls" '172.31.0.1 3128'
+check 'the image label was read' has "$LOG/docker.calls" 'gh-runners.proxy-trust'
+check 'the journal says the proxy is in use' grep -q 'caching proxy in use at 172.31.0.1:3128' <<<"$err"
+check 'proxy settings are arguments, not part of the slot environment' lacks "$LOG/docker.run.env" 'HTTPS_PROXY'
+check 'nothing secret in the arguments' no_secrets_in "$argv"
+check 'privileged DinD flags are unchanged' bash -c "grep -qx -- --privileged '$argv' && grep -qx /var/lib/docker '$argv'"
+
+reset; proxy_env; PROXY_ADDR=172.31.0.1:3129 run "$LIB/slot-run.sh" 1
+check 'PROXY_ADDR is used for the proxy variables' hasline "$argv" 'HTTPS_PROXY=http://172.31.0.1:3129'
+check 'and for the probe' has "$LOG/nsenter.calls" '172.31.0.1 3129'
+
+reset; proxy_env; NSENTER_RC=1 run "$LIB/slot-run.sh" 1
+check 'a proxy that does not answer: degraded mode' degraded_ok 'no proxy answers at 172.31.0.1:3128'
+reset; proxy_env; STUB_IMAGE_LABEL='' run "$LIB/slot-run.sh" 1
+check 'an image without the label: degraded mode' degraded_ok 'gh-runners.proxy-trust=1'
+check 'and the proxy is not even probed' test ! -e "$LOG/nsenter.calls"
+reset; proxy_env; STUB_IMAGE_LABEL=0 run "$LIB/slot-run.sh" 1
+check 'a label with another value: degraded mode' degraded_ok 'gh-runners.proxy-trust=1'
+reset; proxy_env; rm -f "$TRUST/aaaaaaaaaaaa.crt"; run "$LIB/slot-run.sh" 1
+check 'no certificate to trust: degraded mode' degraded_ok 'no CA certificate'
+printf 'x\n' >"$TRUST/aaaaaaaaaaaa.crt"
+reset; proxy_env; PROXY_CA_BASE=$T/missing run "$LIB/slot-run.sh" 1
+check 'a missing trust directory: degraded mode' degraded_ok 'no CA certificate'
+# shellcheck disable=SC2016  # the command substitution must stay literal: it is the hostile value
+for bad in 172.31.0.1 ':3128' '172.31.0.1:' 'a b:1' '$(id):1' '172.31.0.1:3128;x'; do
+  reset; proxy_env; PROXY_ADDR=$bad run "$LIB/slot-run.sh" 1
+  check "PROXY_ADDR '$bad' is not accepted: degraded mode" degraded_ok 'PROXY_ADDR is not host:port'
+done
+check 'and a bad address is never probed' test ! -e "$LOG/nsenter.calls"
+
+reset; proxy_env; STUB_PULL_NEEDED=1 run "$LIB/slot-run.sh" 1
+check 'an image that is not local yet is pulled before its label is read' has "$LOG/docker.calls" 'pull --quiet'
+check 'and then proxied mode applies' hasline "$argv" 'HTTPS_PROXY=http://172.31.0.1:3128'
+reset; proxy_env; STUB_PULL_NEEDED=1 STUB_PULL_FAILS=1 run "$LIB/slot-run.sh" 1
+check 'an image that cannot be pulled: degraded mode, the docker run decides' degraded_ok 'gh-runners.proxy-trust=1'
+
+reset; proxy_env; NSENTER_RC=1 DOCKER_RUN_RC=3 run "$LIB/slot-run.sh" 1
+check 'degraded mode keeps the exit code of the container' rc_is 3
+reset; proxy_env; resp GET /repos/o/r 200 '{"private":false}'; run "$LIB/slot-run.sh" 1
+check 'the private-repo guard still comes first with the proxy on (78)' rc_is 78
+check 'and nothing proxy-related ran' test ! -e "$LOG/nsenter.calls"
+proxy_clear
 
 # --- slot-cleanup.sh --------------------------------------------------------------------------
 echo 'slot-cleanup.sh'

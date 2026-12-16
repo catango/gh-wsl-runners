@@ -14,6 +14,10 @@
 #                   `runners` namespace, interception of an allowlisted host, tunnelling of others, a
 #                   cache hit on the second request, no caching with Authorization, refused ports,
 #                   free disk. The probes fetch one small public file, which stays in the cache.
+#   slots           the slot wiring (Phase 7 step 4): PROXY_ENABLED, PROXY_ADDR and PROXY_NO_PROXY, the runner
+#                   image label gh-runners.proxy-trust=1, installed slot-run.sh / proxy.sh and the unit
+#                   ordering, how each running slot container is wired (proxied or uncached) and how many
+#                   slot starts fell back to degraded mode in the last 24 h. Prints no container environment.
 #   all             every part that exists so far
 #
 # Prints PASS/FAIL per check with evidence, then diagnostics, and saves the report to a file so it
@@ -27,7 +31,7 @@ PART=${1:-}
 ARG=${2:-}
 REPORT=${REPORT:-/tmp/gh-runners-phase7-${PART:-none}-$(date +%Y%m%d-%H%M%S).txt}
 RUNNERS_ENV=${RUNNERS_ENV:-/etc/gh-runners/runners.env}
-PARTS=(image ca service)
+PARTS=(image ca service slots)
 
 PASS=0
 FAIL=0
@@ -674,6 +678,124 @@ check_service() {
   service_disk
 }
 
+# --- part: slots -------------------------------------------------------------------------------
+SLOT_LIB_DIR=/usr/local/lib/gh-runners
+SLOT_UNIT_TEMPLATE=gh-runner@1.service
+
+# in_list ITEM LIST: ITEM is one of the comma-separated entries of LIST.
+in_list() { [[ ",$2," == *",$1,"* ]]; }
+
+slots_config() {
+  local enabled addr nop missing want
+  section 'Slot wiring: configuration (runners.env)'
+  enabled=$(setting PROXY_ENABLED)
+  addr=$(setting PROXY_ADDR)
+  nop=$(setting PROXY_NO_PROXY)
+  case ${enabled:-false} in
+    true) pass 'PROXY_ENABLED=true: slots use the proxy when it runs and the image supports it' ;;
+    false) pass 'PROXY_ENABLED=false: slots run uncached (switch on after this part passes)' ;;
+    *) fail "PROXY_ENABLED is '$enabled': only the exact value true switches the proxy on, anything else means off" ;;
+  esac
+  addr=${addr:-172.31.0.1:3128}
+  if [[ $addr =~ ^172\.31\.0\.[0-9]{1,3}:[0-9]{1,5}$ ]]; then pass "PROXY_ADDR=$addr is on the runner daemon's docker0"; else fail "PROXY_ADDR '$addr' is not 172.31.0.x:port"; fi
+  missing=''
+  for want in github.com .github.com api.github.com .actions.githubusercontent.com .blob.core.windows.net ghcr.io 172.31.0.1; do
+    in_list "$want" "$nop" || missing+=" $want"
+  done
+  if [[ -z $missing ]]; then pass 'PROXY_NO_PROXY bypasses the GitHub control plane, Actions storage, ghcr.io and the runner daemon'; else
+    fail "PROXY_NO_PROXY lacks:$missing (see config/runners.env.example)"
+  fi
+}
+
+slots_image() {
+  local image label
+  section 'Slot wiring: runner image'
+  image=$(setting RUNNER_IMAGE)
+  if [[ $image =~ @sha256:[0-9a-f]{64}$ ]]; then pass 'RUNNER_IMAGE is pinned by digest'; else
+    fail 'RUNNER_IMAGE is not pinned by digest'
+    return
+  fi
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    fail "RUNNER_IMAGE is not on the runner daemon yet (sudo docker pull $image)"
+    return
+  fi
+  label=$(docker image inspect -f '{{index .Config.Labels "gh-runners.proxy-trust"}}' "$image" 2>/dev/null || true)
+  if [[ $label == 1 ]]; then pass 'the runner image carries gh-runners.proxy-trust=1 (it installs the proxy CA before it starts dockerd)'; else
+    fail "the runner image has no gh-runners.proxy-trust=1 label (it predates Phase 7 step 4): build and pin the new image first"
+  fi
+}
+
+slots_installed() {
+  local f unit_after
+  section 'Slot wiring: installed files'
+  for f in slot-run.sh proxy.sh; do
+    if [[ -f $SLOT_LIB_DIR/$f ]] && cmp -s "$REPO_DIR/slots/lib/$f" "$SLOT_LIB_DIR/$f"; then pass "$SLOT_LIB_DIR/$f matches this checkout"; else
+      fail "$SLOT_LIB_DIR/$f is missing or differs from this checkout (sudo ./install.sh)"
+    fi
+  done
+  unit_after=$(systemctl show "$SLOT_UNIT_TEMPLATE" -p After --value 2>/dev/null || true)
+  if [[ " $unit_after " == *' runners-proxy.service '* ]]; then pass 'gh-runner@.service starts after runners-proxy.service'; else
+    fail 'gh-runner@.service has no After=runners-proxy.service (sudo ./install.sh)'
+  fi
+}
+
+slots_runtime() {
+  local enabled addr containers c vars trust nproxied=0 nplain=0 n_in n_out reasons
+  section 'Slot wiring: running slot containers'
+  enabled=$(setting PROXY_ENABLED)
+  addr=$(setting PROXY_ADDR)
+  addr=${addr:-172.31.0.1:3128}
+  containers=$(docker ps --filter label=gh-runners.slot --format '{{.Names}}' 2>/dev/null | sort || true)
+  if [[ -z $containers ]]; then
+    note 'no slot container is running (slots wait for a job only while registered)'
+  else
+    for c in $containers; do
+      # Only the proxy variables leave this pipe: a slot container's environment also holds the JIT config.
+      vars=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" 2>/dev/null | grep -E '^HTTPS_PROXY=' || true)
+      trust=$(docker inspect -f '{{range .Mounts}}{{.Destination}} {{.RW}}{{"\n"}}{{end}}' "$c" 2>/dev/null | grep -c '^/run/proxy-trust false$' || true)
+      if [[ $vars == "HTTPS_PROXY=http://$addr" && $trust == 1 ]]; then
+        nproxied=$((nproxied + 1))
+        note "$c: proxied (HTTPS_PROXY=http://$addr, trust mounted read-only)"
+      elif [[ -z $vars && $trust == 0 ]]; then
+        nplain=$((nplain + 1))
+        note "$c: uncached (no proxy settings)"
+      else
+        fail "$c has inconsistent proxy wiring (variable: '${vars:-none}', trust mounts: $trust)"
+      fi
+    done
+    case ${enabled:-false} in
+      true)
+        if ((nplain == 0)); then pass "PROXY_ENABLED=true and every running slot container ($nproxied) is proxied"; else
+          note "$nplain slot container(s) are uncached: they started before the switch, or ran in degraded mode (journal below). A slot picks up changes at its next start, after its job."
+        fi
+        ;;
+      *)
+        if ((nproxied == 0)); then pass "PROXY_ENABLED is off and no slot container is proxied"; else
+          note "$nproxied slot container(s) are still proxied: they started before the switch was turned off"
+        fi
+        ;;
+    esac
+  fi
+
+  n_in=$(journalctl -u 'gh-runner@*.service' --since '24 hours ago' --no-pager -o cat 2>/dev/null | grep -c 'caching proxy in use' || true)
+  n_out=$(journalctl -u 'gh-runner@*.service' --since '24 hours ago' --no-pager -o cat 2>/dev/null | grep -c 'caching proxy not used' || true)
+  note "slot starts in the last 24 h: $n_in proxied, $n_out degraded"
+  if [[ ${enabled:-false} == true && $n_out -gt 0 ]]; then
+    reasons=$(journalctl -u 'gh-runner@*.service' --since '24 hours ago' --no-pager -o cat 2>/dev/null | grep 'caching proxy not used' | sed 's/^.*(\(.*\))$/\1/' | sort | uniq -c | sort -rn | head -n 5 || true)
+    note 'reasons for degraded starts (count, reason):'
+    show "$reasons"
+  elif ((n_out == 0)); then
+    pass 'no slot start fell back to degraded mode in the last 24 h'
+  fi
+}
+
+check_slots() {
+  slots_config
+  slots_image
+  slots_installed
+  slots_runtime
+}
+
 diagnostics() {
   section 'Diagnostics'
   local host
@@ -706,10 +828,12 @@ main() {
     image) check_image ;;
     ca) check_ca ;;
     service) check_service ;;
+    slots) check_slots ;;
     all)
       check_image
       check_ca
       check_service
+      check_slots
       ;;
   esac
   diagnostics
@@ -720,7 +844,7 @@ main() {
 }
 
 case $PART in
-  image | ca | service | all) ;;
+  image | ca | service | slots | all) ;;
   *) usage ;;
 esac
 tools=(openssl)

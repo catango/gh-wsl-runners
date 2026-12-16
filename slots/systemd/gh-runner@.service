@@ -1,9 +1,10 @@
 [Unit]
 Description=Ephemeral GitHub Actions runner slot %i
 # docker.service is the runner daemon (inside the runners network namespace); it also pulls in
-# runners-netns.service. runners-mirror.service (Phase 4) only orders: it is not required.
+# runners-netns.service. runners-mirror.service (Phase 4) and runners-proxy.service (Phase 7) only order:
+# they are not required, a slot without them runs uncached.
 Requires=docker.service
-After=docker.service runners-mirror.service network-online.target
+After=docker.service runners-mirror.service runners-proxy.service network-online.target
 Wants=network-online.target
 # Every job ends the container, so every job is a restart. A slot with 10-20 s jobs restarts about
 # 20 times in 10 minutes (RestartSec plus guard, registration and dockerd start-up take >= 25 s per

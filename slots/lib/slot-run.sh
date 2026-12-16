@@ -5,6 +5,7 @@
 # Env comes from /etc/gh-runners/runners.env then slot-SLOT.env (systemd EnvironmentFile):
 #   GITHUB_OWNER GITHUB_REPO GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_KEY_FILE
 #   RUNNER_LABELS RUNNER_NAME_PREFIX RUNNER_IMAGE SLOT_CPUS SLOT_MEMORY   (RUNNER_GROUP_ID optional)
+# Optional, Phase 7 caching proxy: PROXY_ENABLED PROXY_ADDR PROXY_NO_PROXY (see proxy.sh)
 #
 # The container is --privileged because it runs its own dockerd (DinD); /var/lib/docker is an
 # anonymous volume (a real filesystem for overlayfs), removed together with the container (--rm).
@@ -14,6 +15,9 @@ LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh
 # shellcheck source-path=SCRIPTDIR
 . "$LIB/common.sh"
+# shellcheck source=proxy.sh
+# shellcheck source-path=SCRIPTDIR
+. "$LIB/proxy.sh"
 
 slot=${1:?usage: slot-run.sh SLOT}
 [[ $slot =~ ^[0-9]+$ ]] || die_config "slot must be a number, got: $slot"
@@ -59,6 +63,7 @@ unset token
   rm -f "$env_file"
 ) &
 
+proxy_setup
 cleanup_workdir
 log "running $container ($RUNNER_IMAGE)"
 exec docker run --rm \
@@ -69,4 +74,5 @@ exec docker run --rm \
   --cpus "$SLOT_CPUS" \
   --memory "$SLOT_MEMORY" \
   --env-file "$env_file" \
+  "${proxy_opts[@]}" \
   "$RUNNER_IMAGE"

@@ -95,6 +95,7 @@ lint_test() {
   scripts/test-slots.sh
   scripts/test-host.sh
   scripts/test-proxy.sh
+  scripts/test-image-entrypoint.sh
 }
 
 lint_docker() {
