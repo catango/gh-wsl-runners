@@ -4,7 +4,7 @@
 #
 # Scope so far: network namespace, Docker Engine, runner daemon config (Phase 1); slot scripts,
 # the gh-runner@.service template and enabling slots 1..SLOT_COUNT (Phase 3); the registry mirror
-# and the weekly prune timer (Phase 4); the proxy CA tooling and its timer (Phase 7, step 2).
+# and the weekly prune timer (Phase 4); the proxy CA tooling, its timer and the proxy service (Phase 7).
 set -euo pipefail
 
 # --- Pins -------------------------------------------------------------------
@@ -30,6 +30,7 @@ SLOT_LIB_DIR=/usr/local/lib/gh-runners
 PROXY_ALLOWLIST=$CONFIG_DIR/proxy/hosts.txt
 PROXY_CA_BASE=$CONFIG_DIR/proxy-ca
 PROXY_CA_SCRIPT=/usr/local/sbin/runners-proxy-ca.sh
+PROXY_DEFAULT_CACHE_MB=40000
 # Slots are only started when all of these are set (values are not validated beyond the image pin
 # and the key file: the slot scripts do that and refuse loudly).
 SLOT_REQUIRED_SETTINGS=(GITHUB_OWNER GITHUB_REPO GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID
@@ -396,6 +397,79 @@ configure_proxy_ca() {
   fi
 }
 
+# Proxy service script and unit (Phase 7). Own flag again: a daemon-reload, never a dockerd restart.
+install_proxy_files() {
+  PROXY_UNIT_CHANGED=0
+  local pair src dest mode
+  for pair in \
+    'host/runners-proxy.sh /usr/local/sbin/runners-proxy.sh 755' \
+    'host/systemd/runners-proxy.service /etc/systemd/system/runners-proxy.service 644'; do
+    read -r src dest mode <<<"$pair"
+    if sync_file "$REPO_DIR/$src" "$dest" "$mode"; then PROXY_UNIT_CHANGED=1; fi
+  done
+}
+
+# warn_proxy_disk CACHE_MB: the cache lives on the runner daemon's data root, on the gh-runners virtual
+# disk. Warns when the free space is below the cache size plus 20 %; never stops the install.
+warn_proxy_disk() {
+  local cache_mb=$1 root avail_mb need_mb
+  root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)
+  [[ -n $root && -d $root ]] || root=/var/lib/docker
+  avail_mb=$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }')
+  [[ $avail_mb =~ ^[0-9]+$ ]] || {
+    log "warning: cannot determine the free space at $root"
+    return 0
+  }
+  need_mb=$((cache_mb + cache_mb / 5))
+  if ((avail_mb < need_mb)); then
+    log "warning: $avail_mb MB free at $root, but the proxy cache (PROXY_CACHE_MB=$cache_mb) plus 20 % wants $need_mb MB; lower PROXY_CACHE_MB in runners.env or free disk space"
+  fi
+}
+
+# Enables and starts the proxy once PROXY_IMAGE is set and pinned and an active CA exists. A running
+# proxy is restarted when its unit changed or it runs another image than PROXY_IMAGE: that only
+# interrupts the cache (jobs started meanwhile run uncached).
+configure_proxy() {
+  ((PROXY_UNIT_CHANGED == 0)) || systemctl daemon-reload
+  if [[ ! -f $RUNNERS_ENV ]]; then
+    log "no $RUNNERS_ENV yet: the proxy stays disabled (see docs/proxy.md)"
+    return
+  fi
+  local image cache_mb running
+  image=$(env_value PROXY_IMAGE)
+  if [[ -z $image ]]; then
+    log 'PROXY_IMAGE is not set in runners.env: the proxy stays disabled'
+    return
+  fi
+  if [[ ! $image =~ @sha256:[0-9a-f]{64}$ ]]; then
+    log 'PROXY_IMAGE must be pinned: ...:<tag>@sha256:<digest>; the proxy stays disabled'
+    return
+  fi
+  if [[ ! -L $PROXY_CA_BASE/active ]]; then
+    log "no active proxy CA under $PROXY_CA_BASE: the proxy stays disabled (sudo $PROXY_CA_SCRIPT status)"
+    return
+  fi
+  cache_mb=$(env_value PROXY_CACHE_MB)
+  cache_mb=${cache_mb:-$PROXY_DEFAULT_CACHE_MB}
+  if [[ ! $cache_mb =~ ^[1-9][0-9]{2,}$ ]]; then
+    log "PROXY_CACHE_MB must be a number of at least 100, got: $cache_mb; the proxy stays disabled"
+    return
+  fi
+  warn_proxy_disk "$cache_mb"
+  systemctl enable runners-proxy.service >/dev/null 2>&1
+  if ! systemctl is-active --quiet runners-proxy.service; then
+    log 'starting runners-proxy.service'
+    systemctl reset-failed runners-proxy.service 2>/dev/null || true
+    systemctl start runners-proxy.service
+    return
+  fi
+  running=$(docker inspect --format '{{.Config.Image}}' runners-proxy 2>/dev/null || true)
+  if ((PROXY_UNIT_CHANGED)) || [[ $running != "$image" ]]; then
+    log 'restarting runners-proxy.service (changed unit or image)'
+    systemctl restart runners-proxy.service
+  fi
+}
+
 main() {
   check_host
   TMP=$(mktemp -d)
@@ -406,6 +480,7 @@ main() {
   install_slot_files
   install_mirror_files
   install_proxy_ca_files
+  install_proxy_files
   start_netns
 
   # Remember whether dockerd was already running before the package install could start it.
@@ -417,9 +492,10 @@ main() {
   start_docker "$was_active"
   configure_mirror
   configure_proxy_ca
+  configure_proxy
   configure_slots
 
-  log 'install complete (Phases 1, 3 and 4, Phase 7 CA tooling)'
+  log 'install complete (Phases 1, 3 and 4, Phase 7 CA tooling and proxy service)'
   printf '    dockerd network namespace: %s\n' \
     "$(ip netns identify "$(systemctl show docker.service -p MainPID --value)" 2>/dev/null || echo 'unknown')"
   printf '    docker %s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 'unreachable')"

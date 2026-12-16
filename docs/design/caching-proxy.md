@@ -22,6 +22,15 @@ tracks progress). Reviewed drafts: `proxy/squid.conf.template`, `proxy/allowlist
     atomically; an activation that cannot stop the proxy, reach Docker or wipe `squid-ssldb` changes
     nothing and is retried; with no active or an expired CA the staged or a fresh CA is activated at
     once; the CA is only issued (and the timer enabled) once `PROXY_IMAGE` is set and pinned.
+11. Squid decides to bump at step 1 (from the host name in the `CONNECT` request), not after a peek.
+    After a peek Squid mimics the origin certificate and copies its subject alternative names
+    (`npmjs.org` and `*.npmjs.org` for `registry.npmjs.org`, several hundred Google names for
+    `proxy.golang.org`, `*.github.com` for the release-asset hosts), and the name constraints of the
+    local CA reject every leaf that lists a name outside the allowlist: found by running the probes of
+    `check-phase7.sh service` against the published image before step 4. A client-first bump names only
+    the requested host. `scripts/smoke-proxy-image.sh` now issues its CA with `ca-rotate.sh` and
+    verifies the leaf of every allowlisted host. This changed the proxy image, so a new image was
+    published and `PROXY_IMAGE` re-pinned.
 
 ## Goal
 

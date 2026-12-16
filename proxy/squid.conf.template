@@ -25,9 +25,14 @@ http_access deny all
 
 # --- Selective TLS interception ------------------------------------------------------------
 # Decrypt only allowlisted hosts; tunnel everything else untouched.
-acl step1 at_step SslBump1
+#
+# The decision is made at step 1, from the host name in the CONNECT request, and "bump" there is a
+# client-first bump: Squid has not contacted the origin yet, so the leaf certificate it generates names
+# only the requested host. Do NOT peek first: after a peek Squid mimics the origin certificate, copies
+# its subject alternative names (npmjs.org and *.npmjs.org, hundreds of Google names for
+# proxy.golang.org, ...), and the name constraints of the local CA reject every one that lists a host
+# outside the allowlist. Upstream certificates are still verified when Squid fetches the content.
 acl bump_hosts ssl::server_name "/etc/squid/allowlist/hosts.txt"
-ssl_bump peek step1
 ssl_bump bump bump_hosts
 ssl_bump splice all
 # Upstream certificates are always verified: never add "sslproxy_cert_error allow".

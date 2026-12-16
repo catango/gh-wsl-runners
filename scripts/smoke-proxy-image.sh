@@ -3,14 +3,16 @@
 # proxy-image-build.yml (before attesting). Needs a Docker daemon and internet access.
 # Usage: scripts/smoke-proxy-image.sh IMAGE
 #
-# What it proves, with a throwaway CA generated here (never a real one; deleted on exit):
+# What it proves, with a throwaway CA issued here by proxy/ca-rotate.sh (the real, name-constrained
+# CA code, on a temporary directory with stub docker and systemctl; never a real CA; deleted on exit):
 #   - the rendered Squid configuration parses (`entrypoint.sh check`), the process runs as UID 13
 #   - the hardened container (read-only root, no capabilities, tmpfs for /run/squid) starts on empty
 #     volumes
-#   - a client in 172.31.0.0/24 gets: an allowlisted HTTPS host decrypted with the test CA, another
-#     host tunnelled with its real certificate, cache hits for a package tarball, no caching of a
-#     request that carries an Authorization header, refusal of other ports
-# The throwaway CA has no name constraints; those belong to proxy/ca-rotate.sh and its tests.
+#   - a client in 172.31.0.0/24 gets: every allowlisted HTTPS host decrypted with a leaf certificate
+#     that verifies against the name-constrained CA (Squid must name only the requested host in the
+#     leaf: copying the origin's alternative names breaks the constraints), another host tunnelled
+#     with its real certificate, cache hits for a package tarball, no caching of a request that
+#     carries an Authorization header, refusal of other ports
 set -euo pipefail
 
 image=${1:?usage: smoke-proxy-image.sh IMAGE}
@@ -35,21 +37,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Throwaway CA. World-readable on purpose: the proxy runs as UID 13 and the file is owned by whoever
-# runs this script (the real host uses root:13 0640).
-mkdir "$TMP/ca"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=smoke test CA' \
-  -keyout "$TMP/ca/ca.key" -out "$TMP/ca/ca.pem" 2>/dev/null
-chmod 0755 "$TMP" "$TMP/ca"
-chmod 0644 "$TMP/ca/ca.key" "$TMP/ca/ca.pem"
-cp "$ROOT/proxy/allowlist/hosts.txt" "$TMP/hosts.txt"
-chmod 0644 "$TMP/hosts.txt"
+# Throwaway CA from the real CA tooling: a name-constrained CA for the allowlist of this checkout.
+# docker and systemctl are stubs, so nothing outside $TMP is touched. The generation directory is made
+# world-readable on purpose: the proxy runs as UID 13 and the files belong to whoever runs this script
+# (the real host uses root:13 0640).
+mkdir -p "$TMP/stubs"
+# shellcheck disable=SC2016  # the stub scripts are written out literally
+printf '#!/bin/sh\ncase "$1 $2" in "volume inspect") exit 1;; esac\nexit 0\n' >"$TMP/stubs/docker"
+# shellcheck disable=SC2016  # the stub scripts are written out literally
+printf '#!/bin/sh\n[ "$1" = cat ] && exit 1\nexit 0\n' >"$TMP/stubs/systemctl"
+chmod +x "$TMP/stubs/docker" "$TMP/stubs/systemctl"
+cp "$ROOT/proxy/allowlist/hosts.txt" "$TMP/allowlist.txt"
+env "PATH=$TMP/stubs:$PATH" "PROXY_CA_BASE=$TMP/ca-base" "PROXY_ALLOWLIST_FILE=$TMP/allowlist.txt" \
+  CA_ALLOW_NONROOT=1 CA_RSA_BITS=2048 "$ROOT/proxy/ca-rotate.sh" auto >/dev/null
+GEN=$(readlink -f "$TMP/ca-base/active")
+chmod 0755 "$TMP" "$TMP/ca-base" "$TMP/ca-base/gen" "$GEN"
+chmod 0644 "$GEN"/*
 
-# The flags runners-proxy.service uses (minus memory limits, which a small CI runner may not honour).
-hardening=(--user 13 --read-only --cap-drop ALL --security-opt no-new-privileges
+# The flags runners-proxy.sh uses (minus memory limits, which a small CI runner may not honour).
+hardening=(--user 13:13 --read-only --cap-drop ALL --security-opt no-new-privileges
   --pids-limit 256 --tmpfs /run/squid:uid=13
   -e PROXY_CACHE_MB=200
-  -v "$TMP/ca:/etc/squid/ca:ro" -v "$TMP/hosts.txt:/etc/squid/allowlist/hosts.txt:ro")
+  -v "$GEN:/etc/squid/ca:ro" -v "$GEN/hosts.txt:/etc/squid/allowlist/hosts.txt:ro")
 
 step 'image contents'
 docker run --rm --entrypoint bash "$image" -c '
@@ -92,11 +101,28 @@ ok 'the proxy answers'
 issuer() { curl -sv --max-time 60 --proxy "$P" "$@" -o /dev/null 2>&1 | sed -n 's/^\* *issuer: *//p' | head -n 1; }
 
 i=$(issuer --cacert /ca/ca.pem https://nodejs.org/dist/index.json)
-[[ $i == *'smoke test CA'* ]] || bad "nodejs.org (allowlisted): issuer is '$i', expected the test CA"
+[[ $i == *'gh-runners proxy CA'* ]] || bad "nodejs.org (allowlisted): issuer is '$i', expected the local CA"
 ok "allowlisted host is decrypted: issuer '$i'"
 
+# Every allowlisted host: the leaf certificate must verify against the name-constrained CA. A leaf that
+# names anything outside the allowlist (Squid copies the origin's alternative names when it mimics the
+# origin certificate) fails here with "permitted subtree violation".
+while read -r h; do
+  [[ -n $h && $h != '#'* ]] || continue
+  for attempt in 1 2 3; do
+    rc=0
+    err=$(curl -s -S --max-time 60 --proxy "$P" --cacert /ca/ca.pem -o /dev/null "https://$h/" 2>&1) || rc=$?
+    ((rc == 0)) && break
+    # 35, 52, 56: transient network trouble worth another try; 60 is a certificate failure: never retried
+    ((rc == 60)) && break
+    sleep 2
+  done
+  ((rc == 0)) || bad "$h: TLS through the proxy failed (curl exit $rc): $err"
+  ok "$h: leaf certificate verifies against the name-constrained CA"
+done </hosts.txt
+
 i=$(issuer https://example.com/)
-[[ -n $i && $i != *'smoke test CA'* ]] || bad "example.com: issuer is '${i:-none}', expected the real one"
+[[ -n $i && $i != *'gh-runners proxy CA'* ]] || bad "example.com: issuer is '${i:-none}', expected the real one"
 ok "other host is tunnelled: issuer '$i'"
 
 tgz=https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz
@@ -111,12 +137,18 @@ ok 'four tarball requests sent (two plain, two with an Authorization header)'
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --proxy "$P" http://example.com:8080/ || true)
 [[ $code == 403 ]] || bad "port 8080 through the proxy: HTTP $code, expected 403"
 ok 'a port other than 80/443 is refused (403)'
-code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --proxy "$P" --proxytunnel https://example.com:8443/ 2>/dev/null || true)
-[[ $code != 200 ]] || bad 'CONNECT to port 8443 was allowed'
-ok 'CONNECT to a port other than 443 is refused'
+# A denied CONNECT is answered "200 Connection established" and the refusal comes as a 403 inside the
+# bumped connection (Squid does that to be able to show an error page). Nothing is forwarded, and a
+# verifying client fails TLS anyway: the local CA cannot sign for example.com (name constraints).
+code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 20 --proxy "$P" --proxytunnel https://example.com:8443/ 2>/dev/null || true)
+[[ $code == 403 ]] || bad "CONNECT to port 8443: inner HTTP $code, expected 403"
+rc=0
+curl -s -o /dev/null --max-time 20 --proxy "$P" --proxytunnel --cacert /ca/ca.pem https://example.com:8443/ 2>/dev/null || rc=$?
+((rc == 60)) || bad "CONNECT to port 8443 with certificate verification: curl exit $rc, expected 60"
+ok 'CONNECT to a port other than 443 is refused (403), and the local CA does not vouch for example.com'
 EOF
 docker run --rm --network "$net" --user 0 --entrypoint bash \
-  -v "$TMP/ca/ca.pem:/ca/ca.pem:ro" "$image" -c "$client" _ "$PROXY_IP" \
+  -v "$GEN/ca.pem:/ca/ca.pem:ro" -v "$GEN/hosts.txt:/hosts.txt:ro" "$image" -c "$client" _ "$PROXY_IP" \
   || {
     echo '--- proxy container log (last 30 lines)' >&2
     docker logs --tail 30 "$name" >&2 || true

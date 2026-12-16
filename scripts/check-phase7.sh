@@ -8,6 +8,12 @@
 #   ca              the proxy CA: files and permissions, certificate fields and name constraints against
 #                   the allowlist, trust directory, daily timer and installed script, and a full
 #                   issue / stage / activate / clean-up cycle in a temporary directory
+#   service         runners-proxy.service and its container: unit state, hardening (user, read-only root,
+#                   no capabilities, limits, exactly four mounts), published only on the docker0 address
+#                   and unreachable from the shared WSL namespace, and, with probes run inside the
+#                   `runners` namespace, interception of an allowlisted host, tunnelling of others, a
+#                   cache hit on the second request, no caching with Authorization, refused ports,
+#                   free disk. The probes fetch one small public file, which stays in the cache.
 #   all             every part that exists so far
 #
 # Prints PASS/FAIL per check with evidence, then diagnostics, and saves the report to a file so it
@@ -21,7 +27,7 @@ PART=${1:-}
 ARG=${2:-}
 REPORT=${REPORT:-/tmp/gh-runners-phase7-${PART:-none}-$(date +%Y%m%d-%H%M%S).txt}
 RUNNERS_ENV=${RUNNERS_ENV:-/etc/gh-runners/runners.env}
-PARTS=(image ca)
+PARTS=(image ca service)
 
 PASS=0
 FAIL=0
@@ -432,6 +438,208 @@ check_ca() {
   ca_dryrun
 }
 
+# --- part: service -----------------------------------------------------------------------------
+NETNS=${RUNNERS_NETNS:-/run/netns/runners}
+SERVICE_UNIT=runners-proxy.service
+SERVICE_CONTAINER=runners-proxy
+CACHE_TEST_URL=https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz
+
+# in_ns CMD...: run CMD inside the `runners` network namespace, where the proxy is published
+in_ns() { nsenter "--net=$NETNS" "$@"; }
+# inspect_field TEMPLATE: one field of the proxy container, empty when there is none
+inspect_field() { docker inspect --format "$1" "$SERVICE_CONTAINER" 2>/dev/null || true; }
+
+service_unit() {
+  local state active result restarts
+  section 'Unit and container'
+  state=$(systemctl is-enabled "$SERVICE_UNIT" 2>&1 || true)
+  if [[ $state == enabled ]]; then pass "$SERVICE_UNIT is enabled"; else fail "$SERVICE_UNIT is '$state' (set PROXY_IMAGE in runners.env, then sudo ./install.sh)"; fi
+  active=$(systemctl is-active "$SERVICE_UNIT" 2>&1 || true)
+  result=$(systemctl show "$SERVICE_UNIT" -p Result --value 2>/dev/null || true)
+  restarts=$(systemctl show "$SERVICE_UNIT" -p NRestarts --value 2>/dev/null || true)
+  note "ActiveState=$active Result=$result NRestarts=${restarts:-?}"
+  if [[ $active == active ]]; then pass "$SERVICE_UNIT is active"; else
+    fail "$SERVICE_UNIT is '$active'"
+    show "$(systemctl status "$SERVICE_UNIT" --no-pager -n 0 2>&1 | head -n 12)"
+    return 1
+  fi
+  if [[ $(inspect_field '{{.State.Running}}') == true ]]; then pass "container $SERVICE_CONTAINER is running (started $(inspect_field '{{.State.StartedAt}}'))"; else
+    fail "container $SERVICE_CONTAINER is not running"
+    return 1
+  fi
+  local want have
+  want=$(setting PROXY_IMAGE)
+  have=$(inspect_field '{{.Config.Image}}')
+  if [[ -n $want && $have == "$want" ]]; then pass 'the container runs the image pinned in PROXY_IMAGE'; else
+    fail "the container runs '$have', PROXY_IMAGE is '$want' (sudo systemctl restart $SERVICE_UNIT)"
+  fi
+  if [[ -n $restarts && $restarts =~ ^[0-9]+$ ]] && ((restarts > 3)); then note "the unit restarted $restarts times since it started: check journalctl -u $SERVICE_UNIT"; fi
+}
+
+service_hardening() {
+  local v mounts gen src nmounts
+  section 'Container hardening (acceptance 7)'
+  v=$(inspect_field '{{.Config.User}}')
+  if [[ $v == 13:13 ]]; then pass 'runs as 13:13 (the proxy user and group), not root'; else fail "runs as '${v:-root}', expected 13:13"; fi
+  v=$(inspect_field '{{.HostConfig.ReadonlyRootfs}}')
+  if [[ $v == true ]]; then pass 'read-only root filesystem'; else fail "ReadonlyRootfs=$v"; fi
+  v=$(inspect_field '{{json .HostConfig.CapDrop}}')
+  if [[ $v == '["ALL"]' ]]; then pass 'CapDrop: ALL'; else fail "CapDrop=$v"; fi
+  v=$(inspect_field '{{json .HostConfig.CapAdd}}')
+  if [[ $v == null || $v == '[]' ]]; then pass 'no added capabilities'; else fail "CapAdd=$v"; fi
+  v=$(inspect_field '{{json .HostConfig.SecurityOpt}}')
+  if grep -q 'no-new-privileges' <<<"$v"; then pass 'no-new-privileges is set'; else fail "SecurityOpt=$v"; fi
+  v=$(inspect_field '{{.HostConfig.Privileged}}')
+  if [[ $v == false ]]; then pass 'not privileged'; else fail "Privileged=$v"; fi
+  v=$(inspect_field '{{.HostConfig.NetworkMode}} {{.HostConfig.PidMode}} {{.HostConfig.IpcMode}}')
+  note "NetworkMode PidMode IpcMode: $v"
+  if grep -qw host <<<"$v"; then fail "the container shares a host namespace: $v"; else pass 'own network, PID and IPC namespaces (none shared with the host)'; fi
+  v=$(inspect_field '{{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}')
+  if [[ $v == '1073741824 256' ]]; then pass 'memory limit 1 GiB, at most 256 processes'; else fail "Memory/PidsLimit: $v (expected 1073741824 256)"; fi
+  v=$(inspect_field '{{json .HostConfig.Tmpfs}}')
+  if grep -q '/run/squid' <<<"$v"; then pass 'a tmpfs on /run/squid'; else fail "Tmpfs=$v"; fi
+
+  mounts=$(inspect_field '{{range .Mounts}}{{.Type}} {{.Name}} {{.Source}} {{.Destination}} {{.RW}}{{"\n"}}{{end}}')
+  nmounts=$(grep -c . <<<"$mounts" || true)
+  note "mounts (type, volume name, destination, writable):"
+  show "$(awk '{ print $1, ($2 == "" ? "-" : $2), $4, $5 }' <<<"$mounts")"
+  if ((nmounts == 4)); then pass 'exactly four mounts'; else fail "$nmounts mounts, expected exactly 4"; fi
+  if grep -q 'docker.sock' <<<"$mounts"; then fail 'the Docker socket is mounted into the proxy'; else pass 'the Docker socket is not mounted'; fi
+  if awk '$1 == "volume" && $2 == "squid-cache" && $4 == "/var/spool/squid" && $5 == "true"' <<<"$mounts" | grep -q .; then pass 'volume squid-cache on /var/spool/squid'; else fail 'squid-cache is not mounted on /var/spool/squid'; fi
+  if awk '$1 == "volume" && $2 == "squid-ssldb" && $4 == "/var/lib/squid/ssl_db" && $5 == "true"' <<<"$mounts" | grep -q .; then pass 'volume squid-ssldb on /var/lib/squid/ssl_db'; else fail 'squid-ssldb is not mounted on /var/lib/squid/ssl_db'; fi
+  gen=$(readlink -f "$CA_BASE/active" 2>/dev/null || true)
+  src=$(awk '$4 == "/etc/squid/ca" && $5 == "false" { print $3 }' <<<"$mounts")
+  if [[ -n $src && $src == "$gen" ]]; then pass 'the active CA generation is mounted read-only on /etc/squid/ca'; else
+    fail "the CA mount is '${src:-missing or writable}', the active generation is '$gen' (restart $SERVICE_UNIT after a CA change)"
+  fi
+  src=$(awk '$4 == "/etc/squid/allowlist/hosts.txt" && $5 == "false" { print $3 }' <<<"$mounts")
+  if [[ -n $src && $src == "$gen/hosts.txt" ]]; then pass "the allowlist is the CA generation's snapshot, read-only"; else fail "the allowlist mount is '${src:-missing or writable}', expected $gen/hosts.txt"; fi
+  if [[ -n $gen && $(stat -c '%a %u:%g' "$gen/ca.key") == '640 0:13' ]]; then pass 'ca.key is 0640 root:13'; else fail 'ca.key is not 0640 root:13'; fi
+}
+
+service_network() {
+  local bindings listeners
+  section 'Reachability (acceptance 8): only inside the runners namespace'
+  if [[ ! -e $NETNS ]]; then
+    fail "$NETNS does not exist (runners-netns.service)"
+    return 1
+  fi
+  bindings=$(inspect_field '{{json .HostConfig.PortBindings}}')
+  note "PortBindings: $bindings"
+  if [[ $bindings == "{\"3128/tcp\":[{\"HostIp\":\"${PROXY_HOST%%:*}\",\"HostPort\":\"${PROXY_HOST##*:}\"}]}" ]]; then pass "published on $PROXY_HOST only"; else fail "unexpected port bindings (expected only $PROXY_HOST)"; fi
+  listeners=$(in_ns ss -ltnH 2>/dev/null | awk '{ print $4 }' | grep ':3128$' || true)
+  note "listening on port 3128 in the runners namespace: ${listeners:-nothing}"
+  if [[ $listeners == "${PROXY_HOST}" ]]; then pass "the only listener on 3128 in the runners namespace is $PROXY_HOST"; else fail "listeners on 3128 in the runners namespace: ${listeners:-none}, expected only $PROXY_HOST"; fi
+  if in_ns timeout 5 bash -c "exec 3<>/dev/tcp/${PROXY_HOST%%:*}/${PROXY_HOST##*:}" 2>/dev/null; then pass 'a TCP connect from inside the runners namespace works'; else fail 'a TCP connect from inside the runners namespace fails'; fi
+  if timeout 5 bash -c "exec 3<>/dev/tcp/${PROXY_HOST%%:*}/${PROXY_HOST##*:}" 2>/dev/null; then fail "the shared WSL namespace can reach $PROXY_HOST"; else pass "from the shared WSL namespace $PROXY_HOST is unreachable"; fi
+  if [[ -z $(ss -ltnH 2>/dev/null | awk '{ print $4 }' | grep ':3128$' || true) ]]; then pass 'nothing listens on port 3128 in the shared WSL namespace'; else fail 'something listens on port 3128 in the shared WSL namespace'; fi
+}
+
+# s_client HOST [CAFILE]: TLS to HOST:443 through the proxy from inside the runners namespace
+s_client() {
+  local host=$1 cafile=${2:-}
+  in_ns timeout 90 openssl s_client -proxy "$PROXY_HOST" -connect "$host:443" -servername "$host" \
+    -verify_hostname "$host" -verify_return_error ${cafile:+-CAfile "$cafile"} </dev/null 2>&1 || true
+}
+
+service_behaviour() {
+  local gen out issuer start v verdicts i n
+  gen=$(readlink -f "$CA_BASE/active" 2>/dev/null || true)
+  section 'Behaviour through the proxy (probes run inside the runners namespace)'
+  if [[ ! -r $gen/ca.pem ]]; then
+    fail 'no active CA certificate to test with'
+    return 1
+  fi
+
+  # Every host the proxy decrypts: the leaf must come from the local CA and verify, chain and host name,
+  # against it. A leaf that names anything outside the allowlist fails the CA's name constraints.
+  while read -r host; do
+    [[ -n $host && $host != '#'* ]] || continue
+    out=$(s_client "$host" "$gen/ca.pem")
+    issuer=$(grep -m1 '^ *i:' <<<"$out" || true)
+    if grep -q 'gh-runners proxy CA' <<<"$issuer" && grep -q 'Verify return code: 0 (ok)' <<<"$out"; then
+      pass "$host is intercepted: a leaf from the local CA that verifies (chain and host name)"
+    else
+      fail "$host was not served with a certificate from the local CA that verifies:"
+      show "$(grep -E 'Verify return code|verify error|^ *i:|CONNECT|HTTP/' <<<"$out" | head -n 6)"
+    fi
+  done <"$gen/hosts.txt"
+
+  out=$(s_client example.com)
+  issuer=$(grep -m1 '^ *i:' <<<"$out" || true)
+  note "example.com (not allowlisted):${issuer:+ $issuer}"
+  if [[ -n $issuer ]] && ! grep -q 'gh-runners proxy CA' <<<"$issuer" && grep -q 'Verify return code: 0 (ok)' <<<"$out"; then
+    pass 'example.com is tunnelled: the real issuer, verified against the system trust store'
+  else
+    fail 'example.com did not come through with its real certificate'
+    show "$(grep -E 'Verify return code|verify error|^ *i:|CONNECT|HTTP/' <<<"$out" | head -n 6)"
+  fi
+
+  out=$(s_client api.github.com)
+  issuer=$(grep -m1 '^ *i:' <<<"$out" || true)
+  if [[ -n $issuer ]] && ! grep -q 'gh-runners proxy CA' <<<"$issuer"; then pass 'api.github.com is not intercepted either'; else fail 'api.github.com got a certificate from the local CA'; fi
+
+  # Two public requests that stay in the (disposable) cache, then two with a bogus Authorization header.
+  start=$(date +%s)
+  for i in 1 2; do
+    v=$(in_ns curl -sS --max-time 90 --proxy "http://$PROXY_HOST" --cacert "$gen/ca.pem" -o /dev/null -w '%{http_code}' "$CACHE_TEST_URL" 2>&1 || true)
+    [[ $v == 200 ]] || fail "request $i for $CACHE_TEST_URL answered '$v'"
+  done
+  for i in 3 4; do
+    in_ns curl -sS --max-time 90 --proxy "http://$PROXY_HOST" --cacert "$gen/ca.pem" -H 'Authorization: Bearer check-phase7' \
+      -o /dev/null "$CACHE_TEST_URL" >/dev/null 2>&1 || true
+  done
+  sleep 1
+  mapfile -t verdicts < <(docker logs "$SERVICE_CONTAINER" 2>/dev/null | awk -v s="$start" '$1 >= s && $7 ~ /left-pad-1\.3\.0\.tgz$/ { split($4, r, "/"); print r[1] }')
+  n=${#verdicts[@]}
+  note "cache verdicts for the four requests (two plain, two with Authorization): ${verdicts[*]:-none}"
+  if ((n == 4)); then
+    if [[ ${verdicts[1]} == *HIT* ]]; then pass 'the second plain request is a cache hit'; else fail "the second plain request was ${verdicts[1]}, expected a hit"; fi
+    if [[ ${verdicts[2]} != *HIT* && ${verdicts[3]} != *HIT* ]]; then pass 'requests with an Authorization header are never served from the cache'; else fail "an Authorization request was a hit: ${verdicts[2]} ${verdicts[3]}"; fi
+  else
+    fail "expected 4 log lines for the test requests, found $n"
+  fi
+
+  v=$(in_ns curl -sS --max-time 30 --proxy "http://$PROXY_HOST" -o /dev/null -w '%{http_code}' http://example.com:8080/ 2>&1 || true)
+  if [[ $v == 403 ]]; then pass 'a plain request to port 8080 is refused (403)'; else fail "port 8080 answered '$v', expected 403"; fi
+  # A denied CONNECT is answered "200 Connection established" and refused with a 403 inside the bumped
+  # connection (Squid does that to show an error page); a verifying client fails TLS: the local CA
+  # cannot vouch for example.com.
+  v=$(in_ns curl -sk --max-time 30 --proxy "http://$PROXY_HOST" --proxytunnel -o /dev/null -w '%{http_code}' https://example.com:8443/ 2>/dev/null || true)
+  if [[ $v == 403 ]]; then pass 'CONNECT to port 8443 is refused (403 inside the connection)'; else fail "CONNECT to 8443: inner status '$v', expected 403"; fi
+  v=0
+  in_ns curl -s --max-time 30 --proxy "http://$PROXY_HOST" --proxytunnel --cacert "$gen/ca.pem" -o /dev/null https://example.com:8443/ >/dev/null 2>&1 || v=$?
+  if [[ $v == 60 ]]; then pass 'and a verifying client fails TLS there (curl exit 60): the local CA does not vouch for example.com'; else fail "a verifying client got curl exit $v, expected 60"; fi
+}
+
+service_disk() {
+  local cache_mb root avail_mb need_mb
+  section 'Disk'
+  cache_mb=$(setting PROXY_CACHE_MB)
+  cache_mb=${cache_mb:-40000}
+  root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+  avail_mb=$(df -Pk "$root" | awk 'NR == 2 { print int($4 / 1024) }')
+  need_mb=$((cache_mb + cache_mb / 5))
+  note "free at $root: $avail_mb MB; PROXY_CACHE_MB=$cache_mb (plus 20 %: $need_mb MB)"
+  if ((avail_mb >= need_mb)); then pass 'enough free space for the cache plus 20 %'; else fail 'less free space than the cache plus 20 %: lower PROXY_CACHE_MB or free disk space'; fi
+  note "cache volume: $(docker system df -v 2>/dev/null | awk '$1 == "squid-cache" { print $NF " in use" }' | head -n 1)"
+}
+
+check_service() {
+  if ((EUID != 0)) && [[ -z ${CHECK_ALLOW_NONROOT:-} ]]; then
+    fail 'run as root: sudo scripts/check-phase7.sh service'
+    return
+  fi
+  PROXY_HOST=$(setting PROXY_ADDR)
+  PROXY_HOST=${PROXY_HOST:-172.31.0.1:3128}
+  if service_unit; then
+    service_hardening
+    service_network || true
+    service_behaviour || true
+  fi
+  service_disk
+}
+
 diagnostics() {
   section 'Diagnostics'
   local host
@@ -439,6 +647,11 @@ diagnostics() {
   if [[ $PART == image || $PART == all ]]; then
     printf -- '-- local proxy images\n'
     { docker images --digests --format 'table {{.Repository}}\t{{.Tag}}\t{{.Digest}}\t{{.Size}}' 2>&1 | grep -E 'REPOSITORY|runner-proxy' || true; } | sed "s|$host|<host>|g" | indent
+  fi
+  if [[ $PART == service || $PART == all ]]; then
+    # Container state only. The proxy's access log lists the hosts the jobs talk to: not dumped here.
+    printf -- '-- proxy container\n'
+    { docker ps --filter name=runners-proxy --format 'table {{.Image}}\t{{.Status}}\t{{.Ports}}' 2>&1 || true; } | sed "s|$host|<host>|g" | indent
   fi
   if [[ $PART == ca || $PART == all ]]; then
     # The CA script logs generation ids (certificate fingerprints), host counts and dates only.
@@ -458,9 +671,11 @@ main() {
   case $PART in
     image) check_image ;;
     ca) check_ca ;;
+    service) check_service ;;
     all)
       check_image
       check_ca
+      check_service
       ;;
   esac
   diagnostics
@@ -471,12 +686,13 @@ main() {
 }
 
 case $PART in
-  image | ca | all) ;;
+  image | ca | service | all) ;;
   *) usage ;;
 esac
 tools=(openssl)
-# Docker is only needed by the parts that run containers.
+# Docker is only needed by the parts that run or inspect containers.
 [[ $PART == ca ]] || tools+=(docker)
+[[ $PART != service && $PART != all ]] || tools+=(nsenter curl ss)
 for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "error: $tool not found" >&2
