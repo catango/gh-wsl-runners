@@ -21,6 +21,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        openssl \
         squid-openssl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -35,9 +36,11 @@ RUN [ "$(id -u proxy)" = 13 ] \
 
 COPY squid.conf.template /etc/squid/squid.conf.template
 COPY storeid-github-assets.sh /usr/local/lib/squid/storeid-github-assets
+COPY sslcrtd-leaf.sh /usr/local/lib/squid/sslcrtd-leaf
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 # Not COPY --chmod: that needs BuildKit, and the runner host builds with the legacy builder (no buildx plugin).
-RUN chmod 0755 /usr/local/lib/squid/storeid-github-assets /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/lib/squid/storeid-github-assets /usr/local/lib/squid/sslcrtd-leaf /usr/local/bin/entrypoint.sh \
+    && command -v openssl >/dev/null
 
 LABEL org.opencontainers.image.title="runner-proxy" \
       org.opencontainers.image.description="Squid caching proxy for the ephemeral runners (TLS interception for an allowlist of public hosts)"

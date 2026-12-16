@@ -474,6 +474,156 @@ okif 'a run while another holds the lock fails (exit 1)' '[[ $rc == 1 ]] && out_
 kill "$LOCKER" 2>/dev/null || true
 wait "$LOCKER" 2>/dev/null || true
 
+
+# --- proxy/sslcrtd-leaf.sh ---------------------------------------------------------------------
+echo 'proxy/sslcrtd-leaf.sh (real openssl, a CA issued by ca-rotate.sh)'
+LEAF=$ROOT/proxy/sslcrtd-leaf.sh
+ca_reset
+ca auto
+GEN=$(readlink -f "$C/base/active")
+LHOSTS=$GEN/hosts.txt
+LD=$T/leaf
+mkdir -p "$LD"
+EOM=$'\001'
+
+# Requests as Squid frames them: header "new_certificate <len> host=<name>", then the rest of the body
+# (Sign, SignHash, CA certificate and key), the length counting from "host=" to the end of the key.
+body_for() { # body_for HOST [SIGN [CERT [KEY]]]
+  printf 'host=%s\nSign=%s\nSignHash=SHA256\n%s%s' "$1" "${2-signTrusted}" "$(cat "${3:-$GEN/ca.pem}")" $'\n'
+  cat "${4:-$GEN/ca.key}"
+}
+req_for() { # req_for HOST [SIGN [CERT [KEY]]]: one complete request
+  local b
+  b=$(body_for "$@"; printf x)
+  b=${b%x}
+  printf 'new_certificate %d %s\n' "${#b}" "$b"
+}
+# lh [VAR=value ...]: run the helper with stdin from the file $LD/in; $LD/out, $LD/err, rc
+lh() {
+  rc=0
+  (cd "$LD" && env "SSLCRTD_ALLOWLIST=$LHOSTS" "TMPDIR=$LD/tmp" "$@" "$LEAF" <"$LD/in" >"$LD/out" 2>"$LD/err") || rc=$?
+}
+mkdir -p "$LD/tmp"
+reply() { # reply N: the N-th reply (1-based) of $LD/out
+  awk -v n="$1" 'BEGIN { RS = "\001" } NR == n { printf "%s", $0 }' "$LD/out"
+}
+issue() { # issue HOST [args of req_for]: one request; reply 1 in $REPLY, leaf in $LD/leaf.pem and $LD/leaf.key
+  req_for "$@" >"$LD/in"
+  lh
+  REPLY=$(reply 1)
+  : >"$LD/leaf.pem"
+  : >"$LD/leaf.key"
+  if [[ $REPLY == "OK "* ]]; then
+    local pem=${REPLY#OK * }
+    printf "%s\n" "$pem" | awk "/BEGIN CERTIFICATE/ { p = 1 } p { print } /END CERTIFICATE/ { exit }" >"$LD/leaf.pem"
+    printf "%s\n" "$pem" | awk "/BEGIN PRIVATE KEY/ { p = 1 } p { print } /END PRIVATE KEY/ { exit }" >"$LD/leaf.key"
+  fi
+}
+
+issue registry.npmjs.org
+okif 'a request for an allowlisted host gets OK' '[[ $rc == 0 && $REPLY == "OK "* ]]'
+okif 'the reply ends with the \001 terminator' '[[ $(tail -c 1 "$LD/out" | od -An -c | tr -d " ") == 001 ]]'
+LEN=$(sed -n '1s/^OK \([0-9]*\) .*/\1/p' "$LD/out")
+BODYLEN=$(awk 'BEGIN { RS = "\001" } NR == 1 { sub(/^OK [0-9]+ /, ""); printf "%d", length($0) }' "$LD/out")
+okif 'the length field counts the certificate and key that follow it' '[[ $LEN == "$BODYLEN" ]]'
+okif 'one certificate and one private key in the reply' '[[ $(grep -c "BEGIN CERTIFICATE" "$LD/out") == 1 && $(grep -c "BEGIN PRIVATE KEY" "$LD/out") == 1 ]]'
+okif 'the helper logs the host and nothing else' '[[ $(<"$LD/err") == "sslcrtd-leaf: issued a certificate for registry.npmjs.org" ]]'
+okif 'no key material on stderr' '! grep -q "PRIVATE KEY" "$LD/err"'
+okif 'the helper wrote no file' '[[ -z $(find "$LD/tmp" -type f) && $(ls "$LD" | sort | tr "\n" " ") == "err in leaf.key leaf.pem out tmp " ]]'
+
+LCERT=$LD/leaf.pem
+LX=$(openssl x509 -in "$LCERT" -noout -text)
+okif 'basicConstraints is critical, CA:FALSE' 'grep -A1 "Basic Constraints: critical" <<<"$LX" | grep -q "CA:FALSE"'
+okif 'keyUsage is critical, digitalSignature only' 'grep -A1 "Key Usage: critical" <<<"$LX" | grep -qx " *Digital Signature"'
+okif 'extendedKeyUsage is serverAuth only' 'grep -A1 "Extended Key Usage" <<<"$LX" | grep -qx " *TLS Web Server Authentication"'
+okif 'the Authority Key Identifier is present and is the CA key identifier' '[[ -n $(openssl x509 -in "$LCERT" -noout -ext authorityKeyIdentifier | sed -n "2p" | tr -d " ") && $(openssl x509 -in "$LCERT" -noout -ext authorityKeyIdentifier | sed -n "2p" | tr -d " ") == "$(openssl x509 -in "$GEN/ca.pem" -noout -ext subjectKeyIdentifier | sed -n "2p" | tr -d " ")" ]]'
+okif 'a Subject Key Identifier is present' 'openssl x509 -in "$LCERT" -noout -ext subjectKeyIdentifier | grep -q :'
+okif 'the only subject alternative name is the host' '[[ $(openssl x509 -in "$LCERT" -noout -ext subjectAltName | sed -n "2,\$p" | tr -d " \n") == "DNS:registry.npmjs.org" ]]'
+okif 'the subject is CN=host' '[[ $(openssl x509 -in "$LCERT" -noout -subject -nameopt RFC2253) == "subject=CN=registry.npmjs.org" ]]'
+okif 'the issuer is the CA subject' '[[ $(openssl x509 -in "$LCERT" -noout -issuer) == "issuer=$(openssl x509 -in "$GEN/ca.pem" -noout -subject | sed "s/^subject=//")" ]]'
+okif 'the leaf key is EC P-256 and belongs to the certificate' '[[ $(openssl pkey -in "$LD/leaf.key" -text -noout | grep -c "prime256v1") == 1 && $(openssl pkey -in "$LD/leaf.key" -pubout | sha256sum) == "$(openssl x509 -in "$LCERT" -pubkey -noout | sha256sum)" ]]'
+okif 'the leaf is valid exactly as long as the CA (not before .. not after)' '[[ $(openssl x509 -in "$LCERT" -noout -startdate) == "$(openssl x509 -in "$GEN/ca.pem" -noout -startdate)" && $(openssl x509 -in "$LCERT" -noout -enddate) == "$(openssl x509 -in "$GEN/ca.pem" -noout -enddate)" ]]'
+okif 'it verifies against the CA in strict mode for server use and for its name' 'openssl verify -x509_strict -purpose sslserver -verify_hostname registry.npmjs.org -CAfile "$GEN/ca.pem" "$LCERT" >/dev/null'
+okif 'and not for another name' '! openssl verify -x509_strict -purpose sslserver -verify_hostname nodejs.org -CAfile "$GEN/ca.pem" "$LCERT" >/dev/null 2>&1'
+SER1=$(openssl x509 -in "$LCERT" -noout -serial)
+issue registry.npmjs.org
+okif 'a second certificate for the same host has another serial' '[[ $(openssl x509 -in "$LD/leaf.pem" -noout -serial) != "$SER1" ]]'
+
+okif 'every allowlisted host gets a strictly verifying leaf' 'bad=""; while read -r h; do [[ -z $h || $h == "#"* ]] && continue; issue "$h"; openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" -CAfile "$GEN/ca.pem" "$LD/leaf.pem" >/dev/null 2>&1 || bad+=" $h"; done <"$LHOSTS"; [[ -z $bad ]]'
+issue NODEJS.ORG
+okif 'an upper-case host is served as lower case' '[[ $REPLY == "OK "* && $(openssl x509 -in "$LD/leaf.pem" -noout -ext subjectAltName | sed -n 2p | tr -d " ") == "DNS:nodejs.org" ]]'
+
+# --- refusals: an ERR reply, no certificate, the loop goes on ---
+errcase() { # errcase DESC HOST [args of req_for]
+  local desc=$1
+  shift
+  issue "$@"
+  okif "$desc" '[[ $rc == 0 && $REPLY == "ERR "* && $REPLY != *BEGIN* && $REPLY != *KEY* ]]'
+}
+errcase 'a host that is not on the allowlist is refused' example.com
+errcase 'a sub-domain of an allowed host is refused (exact names only)' www.nodejs.org
+errcase 'a wildcard name is refused' '*.nodejs.org'
+errcase 'a name with a space is refused' 'nodejs.org evil.com'
+errcase 'a name with a slash is refused' 'nodejs.org/x'
+errcase 'a name with a comma is refused' 'nodejs.org,evil.com'
+errcase 'a name with a trailing dot is refused' 'nodejs.org.'
+errcase 'a name with a leading hyphen is refused' '-nodejs.org'
+errcase 'an empty name is refused' ''
+errcase 'an over-long name is refused' "$(printf 'a%.0s' {1..70}).nodejs.org"
+errcase 'Sign=signUntrusted is refused' nodejs.org signUntrusted
+errcase 'Sign=signSelf is refused' nodejs.org signSelf
+errcase 'a missing Sign line is refused' nodejs.org ''
+printf 'garbage\n' >"$LD/bad.pem"
+errcase 'a request without a CA certificate is refused' nodejs.org signTrusted "$LD/bad.pem"
+errcase 'a request without a CA key is refused' nodejs.org signTrusted "$GEN/ca.pem" "$LD/bad.pem"
+{ echo '-----BEGIN CERTIFICATE-----'; echo 'bm90IGEgY2VydGlmaWNhdGU='; echo '-----END CERTIFICATE-----'; } >"$LD/junk-cert.pem"
+errcase 'a certificate that is not one is refused' nodejs.org signTrusted "$LD/junk-cert.pem"
+# a host that is on the allowlist file but outside the CA's name constraints
+printf 'nodejs.org\nexample.com\n' >"$LD/wide.txt"
+req_for example.com >"$LD/in"
+lh "SSLCRTD_ALLOWLIST=$LD/wide.txt"
+okif 'a host outside the CA name constraints is refused even if listed (strict self-check)' '[[ $(reply 1) == "ERR "* && $(reply 1) != *BEGIN* ]]'
+okif 'and the refusal is logged without a certificate' 'grep -q "refused example.com" "$LD/err" && ! grep -q "PRIVATE KEY" "$LD/err"'
+# a CA that cannot be used: no key identifier
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=no skid' -keyout "$LD/nk.key" -out "$LD/nk.pem" \
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'subjectKeyIdentifier=none' 2>/dev/null
+okif 'the test CA without a key identifier is really without one' '! openssl x509 -in "$LD/nk.pem" -noout -ext subjectKeyIdentifier 2>/dev/null | grep -q :'
+errcase 'a CA without a key identifier is refused (no leaf without an AKI)' nodejs.org signTrusted "$LD/nk.pem" "$LD/nk.key"
+
+# a CA that only strict verification rejects: basicConstraints not marked critical
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=lax ca' -keyout "$LD/lax.key" -out "$LD/lax.pem" \
+  -addext 'basicConstraints=CA:TRUE' -addext 'keyUsage=critical,keyCertSign' 2>/dev/null
+printf 'nodejs.org\n' >"$LD/one.txt"
+req_for nodejs.org signTrusted "$LD/lax.pem" "$LD/lax.key" >"$LD/in"
+lh "SSLCRTD_ALLOWLIST=$LD/one.txt"
+okif 'a CA that fails strict verification gets no leaf (the self-check is strict)' '[[ $(reply 1) == "ERR "* && $(reply 1) != *BEGIN* ]]'
+
+# --- protocol ---
+{ req_for nodejs.org; req_for example.com; req_for registry.npmjs.org; } >"$LD/in"
+lh
+okif 'three requests in one stream give three replies in order' '[[ $(reply 1) == "OK "* && $(reply 2) == "ERR "* && $(reply 3) == "OK "* && -z $(reply 4) && $rc == 0 ]]'
+okif 'an ERR in the middle does not stop the helper' '[[ $(grep -c "BEGIN CERTIFICATE" "$LD/out") == 2 ]]'
+: >"$LD/in"
+lh
+okif 'end of input ends the helper cleanly with no output' '[[ $rc == 0 && ! -s $LD/out ]]'
+framing() { # framing DESC INPUT: the helper exits 1 and says nothing on stdout
+  printf '%b' "$2" >"$LD/in"
+  lh
+  okif "$1" '[[ $rc == 1 && ! -s $LD/out ]]'
+}
+framing 'an unknown request code ends the helper (exit 1)' 'other_request 5 host=a\n\n'
+framing 'a non-numeric length ends the helper' 'new_certificate xx host=nodejs.org\n\n'
+framing 'a length over the limit ends the helper' 'new_certificate 999999 host=nodejs.org\n\n'
+framing 'a length shorter than the header ends the helper' 'new_certificate 3 host=nodejs.org\n\n'
+framing 'a truncated body ends the helper' 'new_certificate 500 host=nodejs.org\nSign=signTrusted\n'
+framing 'a header without a length ends the helper' 'new_certificate\n'
+req_for nodejs.org | head -c 1000 >"$LD/in"
+lh
+okif 'a request cut off in the middle of the CA certificate ends the helper' '[[ $rc == 1 && ! -s $LD/out ]]'
+okif 'the CA key and the request are not in anything the helper printed on a failure' '! grep -q "PRIVATE KEY" "$LD/err" "$LD/out"'
+{ printf 'new_certificate 70000 host=nodejs.org\n'; head -c 70000 /dev/zero | tr '\0' a; printf '\n'; } >"$LD/in"
+lh
+okif 'a body over the size limit is refused before it is read (exit 1, no reply)' '[[ $rc == 1 && ! -s $LD/out ]] && grep -q "over the limit" "$LD/err"'
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

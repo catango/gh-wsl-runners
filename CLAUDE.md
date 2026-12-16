@@ -158,6 +158,7 @@ Slot count and limits come from config, not code.
 | `scripts/check-phase7.sh <part>`, `scripts/accept-phase7.sh <scenario>` | `image` and `ca` done: passed on the real host (2026-12-16; 11 of 11 and 28 of 28); `service` passed on the host (2026-12-16, after fixing its mount check); the rest planned | Per step: read-only PASS/FAIL report with evidence (parts `image`, `ca`, `service`, `slots`, `stats`, `all`) and the scenarios that change state (proxied, degraded, cache, mise, rotation); both save a secret-free report under `/tmp` |
 | `proxy/squid.conf.template`, `proxy/allowlist/hosts.txt` | reviewed; run in the smoke test (Squid 7.7), not on a host | Squid config (selective client-first bump decided at step 1 from the `CONNECT` host, so leaf certificates name only the requested host and satisfy the CA's name constraints; cache rules, no caching with `Authorization`, pinger off) and the allowlist that drives both the bump/cache ACLs and the CA name constraints |
 | `proxy/Dockerfile`, `proxy/entrypoint.sh` | done: built, smoke-tested, published and pulled on the host (`check-phase7.sh image`, 2026-12-16); not yet run as a service | Proxy image: `ubuntu:26.04` by digest, `squid-openssl`, runs as `proxy`; entrypoint renders the template, initialises ssl_db and cache dir |
+| `proxy/sslcrtd-leaf.sh` (installed as `sslcrtd-leaf`; tests in `scripts/test-proxy.sh`) | drafted, unit-tested with real `openssl` (mutation-checked), run in the smoke test against Squid 7.7 and with Python 3.14 clients; not yet run on a host | Squid certificate helper: mints leaf certificates with key identifiers, `serverAuth` and the host as only name; only for exact allowlist hosts; every leaf must pass `openssl verify -x509_strict` against the signing CA before it is returned |
 | `proxy/storeid-github-assets.sh` (installed as `storeid-github-assets`; tests in `scripts/test-proxy.sh`, part of `scripts/lint.sh`) | drafted, unit-tested; URL shapes not yet seen on the real host | StoreID helper: query-less cache key for GitHub release-asset URLs only, `ERR` for everything else |
 | `proxy/ca-rotate.sh` (installed as `runners-proxy-ca.sh`), `host/systemd/runners-proxy-ca.{service,timer}` | drafted, unit-tested with real `openssl` and stub `docker`/`systemctl` (`scripts/test-proxy.sh`, `install.sh` parts in `scripts/test-host.sh`); not yet run on a host | Name-constrained CA generation and staged rotation (stage, activate, clean up); `install.sh` issues the first CA once `PROXY_IMAGE` is pinned and enables the daily timer |
 | `host/runners-proxy.sh` (installed as `runners-proxy.sh`), `host/systemd/runners-proxy.service` | done: unit-tested with stub `docker` (`scripts/test-host.sh`, `install.sh` `configure_proxy`); runs on the host, `check-phase7.sh service` 39 of 41 on 2026-12-16 (the 2 failures were a bug in the check, fixed) | Runs the hardened proxy container on the runner daemon (refuses with exit 78 an unpinned `PROXY_IMAGE`, a `PROXY_ADDR` outside `172.31.0.x`, a bad cache size, no active CA or an `ca.key` that others can read) |
@@ -336,7 +337,10 @@ Components:
   `entrypoint.sh` renders the template into `/run/squid/squid.conf`, creates `ssl_db` and the cache
   dir when empty, then `exec squid -N`. The StoreID helper answers `OK store-id=<scheme+host+path
   without query>` only for the exact GitHub release-asset path patterns on
-  `release-assets.githubusercontent.com` and `objects.githubusercontent.com`, `ERR` otherwise.
+  `release-assets.githubusercontent.com` and `objects.githubusercontent.com`, `ERR` otherwise. Leaf
+  certificates for the intercepted hosts come from `sslcrtd-leaf` (set as `sslcrtd_program`), not from
+  Squid's `security_file_certgen`: its leaves lack an Authority Key Identifier, which OpenSSL strict
+  mode (Python 3.13+ default) rejects. See design amendment 12.
 - **Allowlist:** exact hostnames, no wildcards. `install.sh` copies it to
   `/etc/gh-runners/proxy/hosts.txt` unless a local file exists. Any change needs a CA reissue.
 - **CA** in `/etc/gh-runners/proxy-ca/` (`active` mounted into the proxy, `trust/` mounted read-only
@@ -434,7 +438,11 @@ not work with the name-constrained CA: Squid mimicked the origin certificate and
 names. Fixed in `proxy/squid.conf.template` (bump at step 1) and covered by the smoke test, which now
 verifies a leaf for every allowlisted host; the re-pinned image (digest `…2d1a`) passes on the host: all 8
 allowlisted hosts verify, other hosts are tunnelled, a second request is a cache hit, requests with
-`Authorization` are never cached, and the proxy is unreachable from the shared namespace. Plan, one
+`Authorization` are never cached, and the proxy is unreachable from the shared namespace. A rehearsal of
+step 4 then showed that Python 3.13+ rejects Squid's leaf certificates (no Authority Key Identifier):
+fixed by our own certificate helper `proxy/sslcrtd-leaf.sh` (design amendment 12), which needs yet
+another new proxy image and a re-pin of `PROXY_IMAGE`; `check-phase7.sh service` then also requires
+strict verification. Plan, one
 reviewable step each, with its check script: (0) docs and design fixes, done; (1) proxy image CI and
 publishing, plus the `Authorization` cache rule, done; (2) CA tooling and its timer, done; (3)
 `runners-proxy.service`, `install.sh` and config, done; (4) slot wiring, runner image entrypoint and

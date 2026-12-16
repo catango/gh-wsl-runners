@@ -127,10 +127,11 @@ check_image() {
     squid -v | grep -q -- "--with-openssl"
     test -x /usr/lib/squid/security_file_certgen
     test -x /usr/local/lib/squid/storeid-github-assets
+    test -x /usr/local/lib/squid/sslcrtd-leaf
     echo tools-ok
   ' 2>&1) || rc=$?
   if ((rc == 0)) && grep -q '^tools-ok$' <<<"$out" && grep -q '^uid=13 ' <<<"$out"; then
-    pass 'runs as UID 13; Squid is built with OpenSSL; certgen and the StoreID helper are present'
+    pass 'runs as UID 13; Squid is built with OpenSSL; certgen, the StoreID helper and the certificate helper are present'
   else
     fail 'the image contents check failed'
   fi
@@ -155,6 +156,7 @@ EOF
   TMPDIRS+=("$ca")
   chmod 0755 "$ca"
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=check-phase7 throwaway CA' \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
     -keyout "$ca/ca.key" -out "$ca/ca.pem" 2>/dev/null
   chmod 0644 "$ca/ca.key" "$ca/ca.pem"
   cp "$REPO_DIR/proxy/allowlist/hosts.txt" "$ca/hosts.txt"
@@ -181,6 +183,38 @@ EOF
     show "$(grep -i 'error\|fatal' <<<"$out")"
   else
     pass 'no errors in the parse output'
+  fi
+
+  section 'Leaf certificate helper (throwaway CA; protocol as Squid sends it)'
+  local body reply leaf
+  body=$(
+    printf 'host=registry.npmjs.org\nSign=signTrusted\nSignHash=SHA256\n'
+    cat "$ca/ca.pem" "$ca/ca.key"
+  )
+  rc=0
+  reply=$({
+    printf 'new_certificate %d %s\n\n' "$((${#body} + 1))" "$body"
+  } | docker run --rm -i --network none --user 13 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --tmpfs /run/squid:uid=13 \
+    -v "$ca/hosts.txt:/etc/squid/allowlist/hosts.txt:ro" \
+    --entrypoint /usr/local/lib/squid/sslcrtd-leaf "$image" 2>/dev/null) || rc=$?
+  if ((rc == 0)) && [[ $reply == 'OK '* ]]; then
+    pass 'the helper answers a certificate request with OK'
+    leaf=$(tr -d '\001' <<<"${reply#OK * }" | awk '/BEGIN CERTIFICATE/ { p = 1 } p { print } /END CERTIFICATE/ { exit }')
+    if [[ -n $(openssl x509 -noout -ext authorityKeyIdentifier <<<"$leaf" 2>/dev/null) ]] \
+      && openssl verify -x509_strict -purpose sslserver -verify_hostname registry.npmjs.org \
+        -CAfile "$ca/ca.pem" <(printf '%s\n' "$leaf") >/dev/null 2>&1; then
+      pass 'the leaf has an Authority Key Identifier and passes strict verification (what Python 3.13+ requires)'
+    else
+      fail 'the leaf does not pass strict verification (an image with the old certificate helper?)'
+    fi
+  else
+    fail "the certificate helper failed (exit $rc, reply '${reply:0:60}')"
+  fi
+  if grep -q 'sslcrtd_program /usr/local/lib/squid/sslcrtd-leaf' <<<"$(docker run --rm --entrypoint grep "$image" sslcrtd_program /etc/squid/squid.conf.template 2>&1)"; then
+    pass 'the Squid template uses that helper'
+  else
+    fail 'the Squid template does not use /usr/local/lib/squid/sslcrtd-leaf'
   fi
 
   section 'Build provenance'
@@ -537,9 +571,9 @@ service_network() {
 
 # s_client HOST [CAFILE]: TLS to HOST:443 through the proxy from inside the runners namespace
 s_client() {
-  local host=$1 cafile=${2:-}
+  local host=$1 cafile=${2:-} strict=${3:-}
   in_ns timeout 90 openssl s_client -proxy "$PROXY_HOST" -connect "$host:443" -servername "$host" \
-    -verify_hostname "$host" -verify_return_error ${cafile:+-CAfile "$cafile"} </dev/null 2>&1 || true
+    -verify_hostname "$host" -verify_return_error ${strict:+-x509_strict} ${cafile:+-CAfile "$cafile"} </dev/null 2>&1 || true
 }
 
 service_behaviour() {
@@ -555,10 +589,10 @@ service_behaviour() {
   # against it. A leaf that names anything outside the allowlist fails the CA's name constraints.
   while read -r host; do
     [[ -n $host && $host != '#'* ]] || continue
-    out=$(s_client "$host" "$gen/ca.pem")
+    out=$(s_client "$host" "$gen/ca.pem" strict)
     issuer=$(grep -m1 '^ *i:' <<<"$out" || true)
     if grep -q 'gh-runners proxy CA' <<<"$issuer" && grep -q 'Verify return code: 0 (ok)' <<<"$out"; then
-      pass "$host is intercepted: a leaf from the local CA that verifies (chain and host name)"
+      pass "$host is intercepted: a leaf from the local CA that verifies (chain, host name, and OpenSSL strict mode as Python 3.13+ applies it)"
     else
       fail "$host was not served with a certificate from the local CA that verifies:"
       show "$(grep -E 'Verify return code|verify error|^ *i:|CONNECT|HTTP/' <<<"$out" | head -n 6)"

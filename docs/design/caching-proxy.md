@@ -31,6 +31,27 @@ tracks progress). Reviewed drafts: `proxy/squid.conf.template`, `proxy/allowlist
     the requested host. `scripts/smoke-proxy-image.sh` now issues its CA with `ca-rotate.sh` and
     verifies the leaf of every allowlisted host. This changed the proxy image, so a new image was
     published and `PROXY_IMAGE` re-pinned.
+12. Leaf certificates come from our own helper, `proxy/sslcrtd-leaf.sh` (installed as
+    `/usr/local/lib/squid/sslcrtd-leaf`, set as `sslcrtd_program`), not from Squid's
+    `security_file_certgen`. Squid's leaves carry only a subject alternative name: no Authority Key
+    Identifier, no key usage, no basic constraints. OpenSSL's strict mode, which Python 3.13+ turns on by
+    default, rejects them (`Missing Authority Key Identifier`), so `urllib`, `requests`, `httpx` and
+    `aiohttp` failed against every allowlisted host while `curl`, `git` and `pip` worked. Found by
+    rehearsing the step 4 `proxied` scenario against the published image. The helper speaks Squid's
+    certificate helper protocol (request `new_certificate <len> host=<name>`, `Sign=signTrusted`,
+    `SignHash=SHA256`, then the signing CA certificate and key in PEM; reply `OK <len> <certificate
+    key>` or `ERR <len> <message>`, each reply ending in `\001`) and mints an EC P-256 leaf with
+    `CA:FALSE`, `digitalSignature`, `serverAuth`, subject and authority key identifiers and the host as
+    its only name, valid exactly as long as the CA. It refuses (ERR) every host that is not an exact
+    allowlist line and every request that is not `signTrusted`, and it only answers with a certificate
+    that passes `openssl verify -x509_strict` against the CA that signed it, so a host outside the CA's
+    name constraints or a CA without key identifiers produces an error, not a certificate. A request that
+    cannot be framed ends the helper (Squid starts a new one). The CA key reaches it only on stdin and
+    lives in shell variables and pipes: no file, no log line. The helper keeps no certificates on disk;
+    the `squid-ssldb` volume is initialised and wiped as before but no longer holds anything (removing it
+    is a later clean-up). Squid still caches generated certificates in memory. Verified against the
+    runner image's Python 3.14 with `urllib`, `requests`, `httpx`, `aiohttp`, `pip` and `curl`; the proxy
+    smoke test and `check-phase7.sh service` now require strict verification for every decrypted host.
 
 ## Goal
 
@@ -58,14 +79,15 @@ public hosts are stored, keyed by URL.
 
 ### Proxy image (built in this public repo)
 
-- `proxy/Dockerfile`: `FROM ubuntu:26.04` pinned by digest; Ubuntu package `squid-openssl`;
-  the StoreID helper; `entrypoint.sh`; `squid.conf.template`. Runs as Squid's `proxy` user —
+- `proxy/Dockerfile`: `FROM ubuntu:26.04` pinned by digest; Ubuntu packages `squid-openssl` and `openssl`;
+  the StoreID helper; the certificate helper (amendment 12); `entrypoint.sh`; `squid.conf.template`. Runs as Squid's `proxy` user —
   verify its UID in the image (13 on Ubuntu) and use that UID for file ownership on the host.
 - Built, attested and published by the image workflow as `ghcr.io/<owner>/runner-proxy`
   (public), same rules as the runner image. The host pins it by tag **and** digest in `PROXY_IMAGE`.
 - `entrypoint.sh`:
   1. Render the template into `/run/squid/squid.conf` (substitute `PROXY_CACHE_MB`).
-  2. If `/var/lib/squid/ssl_db` is empty: `security_file_certgen -c -s /var/lib/squid/ssl_db -M 16MB`.
+  2. If `/var/lib/squid/ssl_db` is empty: `security_file_certgen -c -s /var/lib/squid/ssl_db -M 16MB` (the
+     certificate helper no longer uses it, amendment 12).
   3. If the cache directory is empty: `squid -z -f /run/squid/squid.conf`.
   4. `exec squid -N -f /run/squid/squid.conf`.
   `entrypoint.sh check` renders the template and runs `squid -k parse` (used by CI with a throwaway

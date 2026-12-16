@@ -68,6 +68,7 @@ docker run --rm --entrypoint bash "$image" -c '
   squid -v | grep -q -- "--with-openssl"
   test -x /usr/local/lib/squid/storeid-github-assets
   test -x /usr/lib/squid/security_file_certgen
+  test -x /usr/local/lib/squid/sslcrtd-leaf
 '
 
 step 'entrypoint check: the rendered configuration parses (read-only root, no capabilities)'
@@ -119,6 +120,15 @@ while read -r h; do
   done
   ((rc == 0)) || bad "$h: TLS through the proxy failed (curl exit $rc): $err"
   ok "$h: leaf certificate verifies against the name-constrained CA"
+  # OpenSSL's strict mode is what Python 3.13+ applies by default (urllib, requests, httpx, aiohttp): it
+  # needs an Authority Key Identifier on the leaf, which Squid's own certificate helper does not issue.
+  s_out=$(echo | openssl s_client -connect "$h:443" -servername "$h" -proxy "$1:3128" -CAfile /ca/ca.pem \
+    -verify_return_error -x509_strict -verify_hostname "$h" -purpose sslserver 2>&1) \
+    || bad "$h: the leaf does not pass OpenSSL strict verification: $(grep -m1 -i 'verify error' <<<"$s_out")"
+  grep -q 'Verification: OK' <<<"$s_out" || bad "$h: no 'Verification: OK' in the strict handshake"
+  aki=$(echo | openssl s_client -connect "$h:443" -servername "$h" -proxy "$1:3128" 2>/dev/null | openssl x509 -noout -ext authorityKeyIdentifier 2>/dev/null | sed -n 2p)
+  [[ -n $aki ]] || bad "$h: the leaf certificate has no Authority Key Identifier"
+  ok "$h: the same leaf passes OpenSSL strict verification and carries an Authority Key Identifier"
 done </hosts.txt
 
 i=$(issuer https://example.com/)
