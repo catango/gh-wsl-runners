@@ -42,5 +42,5 @@ jobs:
       - name: Dockerfile (hadolint)
         run: scripts/lint.sh docker
 
-      - name: Slot script tests
+      - name: Unit tests (slots, host, proxy)
         run: scripts/lint.sh test

@@ -96,9 +96,11 @@ A repo-level runner only takes jobs from the repository it registered to.
 | Default WSL NAT networking (not mirrored) | Does not change behaviour for other distros; keeps listeners off the LAN. |
 | Squid caching proxy with selective TLS interception (Phase 7) | Cuts the download volume of public artifacts (tool binaries, runtimes, package tarballs). Jobs never write to the cache; only upstream responses from allowlisted public hosts are stored, keyed by URL. |
 | Interception limited to `proxy/allowlist/hosts.txt`; the local CA is name-constrained to exactly that list, valid 90 days, rotated in stages | A stolen CA key can only impersonate allowlisted public hosts. The allowlist is the single source for the Squid ACLs and the CA constraints. |
-| Everything off the allowlist is tunnelled, GitHub control plane / Actions storage / ghcr.io bypass the proxy | Private content (repo contents, private packages, Actions artifacts and caches) never passes through the cache. |
+| Everything off the allowlist is tunnelled, GitHub control plane / Actions storage / ghcr.io bypass the proxy | Private content (repo contents, private packages, Actions artifacts and caches) never passes through the cache. On allowlisted hosts, authenticated requests are not cached (next rows). Accepted residual risk: release assets of private repositories come from signed URLs on allowlisted hosts and are keyed by their unguessable UUID path (see `docs/proxy.md`). |
 | Proxy settings only for the runner process and job steps, not for containers started inside jobs | Their images do not trust the local CA. Docker Hub pulls keep using the registry mirror. |
 | Degraded mode: a broken or absent proxy never stops a slot | Jobs then run uncached, with a warning in the journal. The proxy is an optimisation, not a dependency. |
+| The slot probes the proxy from inside the `runners` namespace and checks that the runner image supports the proxy | The proxy is published on `172.31.0.1`, which the shared namespace (where `slot-run.sh` runs) cannot reach by design, so a plain TCP connect would always fail. A runner image without the trust handling (image label `gh-runners.proxy-trust=1`) would fail TLS in proxied jobs, so it gets degraded mode instead. |
+| Requests that carry an `Authorization` header are never cached | Allowlisted hosts such as `registry.npmjs.org` also serve private packages. The cache must not hand one repository's private content to another repository's job, whatever the upstream cache headers say. |
 | Proxy image built in this repo, pinned by tag and digest on the host (`PROXY_IMAGE`) | Same trust model as the runner image. The CA key is generated on the host and never enters an image or git. |
 | A shared read-only mise tool store was considered and dropped | With the proxy, mise downloads are served locally and jobs keep running `mise install` unchanged. Do not add a mise store or any other shared tool volume. |
 
@@ -148,13 +150,17 @@ Slot count and limits come from config, not code.
 | `.github/workflows/runner-image-build.yml` | done, ran from main | Weekly + on-change image build, push, smoke test of the pushed digest, provenance attestation, digest in the job summary |
 | `scripts/smoke-image.sh` | drafted | Image smoke test shared by `image-check.yml` and the publishing workflow |
 | `scripts/test-image-jit.sh`, `docs/runner-image.md` | drafted | Manual image tests: inner dockerd smoke test and an end-to-end run with a JIT config from your own `gh` login |
+| `README.md`, `SECURITY.md`, `.mise.toml`, `.gitattributes` | done | Entry page and doc links, vulnerability reporting, pinned lint tools (keep in step with `scripts/install-lint-tools.sh`), CRLF rule for `*.cmd` |
 | `docs/design/caching-proxy.md` | approved design | Phase 7 design; this file's Phase 7 section summarises it |
+| `scripts/test-proxy.sh` | drafted | Tests of the proxy entrypoint (stub `squid`) and the StoreID helper; later the CA and proxy-service tests; part of `scripts/lint.sh` |
+| `.github/workflows/proxy-image-check.yml`, `.github/workflows/proxy-image-build.yml` | planned | PR build-only check of the proxy image (throwaway CA, `entrypoint.sh check`, smoke test) and the publishing workflow (same triggers, permissions and attestation as `runner-image-build.yml`) |
+| `scripts/check-phase7.sh <part>`, `scripts/accept-phase7.sh <scenario>` | planned | Per step: read-only PASS/FAIL report with evidence (parts `image`, `ca`, `service`, `slots`, `stats`, `all`) and the scenarios that change state (proxied, degraded, cache, mise, rotation); both save a secret-free report under `/tmp` |
 | `proxy/squid.conf.template`, `proxy/allowlist/hosts.txt` | reviewed drafts, never run | Squid config (selective bump, cache rules) and the allowlist that drives both the bump/cache ACLs and the CA name constraints |
 | `proxy/Dockerfile`, `proxy/entrypoint.sh` | drafted, entrypoint tested with stub `squid`; image never built or run | Proxy image: `ubuntu:26.04` by digest, `squid-openssl`, runs as `proxy`; entrypoint renders the template, initialises ssl_db and cache dir |
 | `proxy/storeid-github-assets.sh` (installed as `storeid-github-assets`; tests in `scripts/test-proxy.sh`, part of `scripts/lint.sh`) | drafted, unit-tested; URL shapes not yet seen on the real host | StoreID helper: query-less cache key for GitHub release-asset URLs only, `ERR` for everything else |
 | `proxy/ca-rotate.sh`, `host/systemd/runners-proxy-ca.{service,timer}` | planned | Name-constrained CA generation and staged rotation (stage, activate, clean up); daily timer |
 | `host/systemd/runners-proxy.service` | planned | Runs the hardened proxy container on the runner daemon |
-| `proxy/proxy-stats.sh`, `scripts/check-phase7.sh`, `docs/proxy.md` | planned | Hit ratio and bytes per host from the journal; host-side report; setup, acceptance, operations |
+| `proxy/proxy-stats.sh`, `docs/proxy.md` | planned | Hit ratio and bytes per host from the journal; setup, acceptance, operations, residual risks and lockfile advice for the private repos |
 
 ## Implementation phases
 
@@ -310,7 +316,7 @@ run's jobs filtered to `status=queued` and matching labels), registers a JIT run
 with the oldest matching job, and deregisters it if no job is taken within a timeout. Poll about
 every 15 s per slot with conditional requests (ETag). The private guard still runs per registration.
 
-**Phase 7 – Caching proxy (design approved, not started).** Full design:
+**Phase 7 – Caching proxy (design approved, in implementation).** Full design:
 [`docs/design/caching-proxy.md`](docs/design/caching-proxy.md); this section is the summary, the
 design doc has the detail. Squid caches immutable public artifacts (tool binaries, runtimes,
 package tarballs) to cut download volume. Jobs never write to the cache; only upstream responses from
@@ -341,22 +347,37 @@ Components:
   at issue. The CA is never installed in `gh-runners` itself, other distros, Windows or any image.
 - **`runners-proxy.service`:** `docker run` on the runner daemon with `--user proxy --read-only
   --cap-drop ALL --security-opt no-new-privileges --memory 1g --pids-limit 256`, a tmpfs on
-  `/run/squid`, volumes `squid-cache` and `squid-ssldb`, the CA and allowlist read-only, published on
+  `/run/squid`, volumes `squid-cache` and `squid-ssldb`, the CA and allowlist read-only (`proxy` is
+  UID 13 in the image, which asserts it at build time), published on
   `172.31.0.1:3128`. No Docker socket, no other mounts. `Restart=always`.
-- **Slot wiring (`slot-run.sh`):** *proxied mode* when `PROXY_ENABLED=true` and a TCP connect to
-  `PROXY_ADDR` works: mount `trust/` read-only, set `HTTP(S)_PROXY` (upper and lower case),
-  `NO_PROXY`, and CA bundle variables (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`,
-  `CARGO_HTTP_CAINFO`, `NODE_EXTRA_CA_CERTS`; Java to be verified). *Degraded mode* otherwise: none
-  of that, a journal warning, the job runs uncached. The runner image entrypoint installs the mounted
-  trust certificates (`update-ca-certificates`) before starting `dockerd` and the runner, and adds no
-  proxy settings to the Docker client config.
-- **Config** (`config/runners.env.example`): `PROXY_ENABLED`, `PROXY_ADDR` (`172.31.0.1:3128`),
+- **Slot wiring (`slot-run.sh`):** *proxied mode* when `PROXY_ENABLED=true`, the runner image carries
+  the label `gh-runners.proxy-trust=1`, and a TCP connect to `PROXY_ADDR` works **from inside the
+  `runners` namespace** (`nsenter --net=/run/netns/runners`; `slot-run.sh` runs in the shared
+  namespace, which cannot reach `172.31.0.1`): mount `trust/` read-only, set `HTTP(S)_PROXY` (upper
+  and lower case), `NO_PROXY`, and CA bundle variables (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+  `PIP_CERT`, `CARGO_HTTP_CAINFO`, `NODE_EXTRA_CA_CERTS`). Java ignores `HTTPS_PROXY`, so Maven and
+  Gradle go direct and need no CA (documented in `docs/proxy.md`). *Degraded mode* otherwise: none of
+  that, a journal warning, the job runs uncached. The runner image entrypoint installs the mounted
+  trust certificates (`update-ca-certificates`) before starting `dockerd` and the runner, starts the
+  inner `dockerd` **without** the proxy variables (`env -u`), and adds no proxy settings to the Docker
+  client config.
+- **Config** (`config/runners.env.example`): `PROXY_ENABLED` (example value `false`: switch it on only
+  after the proxy runs and `RUNNER_IMAGE` has the trust handling), `PROXY_ADDR` (`172.31.0.1:3128`),
   `PROXY_IMAGE` (tag and digest), `PROXY_CACHE_MB` (40000), `PROXY_NO_PROXY`.
+- **First CA issue:** with no active CA there is nothing to wait for, so the first run stages and
+  activates in one go; the 24 h gap applies to every later rotation.
+- **Squid cache rules:** besides the allowlist, `cache deny` for requests with an `Authorization`
+  header (see the decisions table).
 - **Observability:** `proxy/proxy-stats.sh` summarises the access log from the journal for a time
   window: requests, hit ratio (`TCP_HIT`, `TCP_MEM_HIT`, `TCP_REFRESH_UNMODIFIED` vs `TCP_MISS`) and
   bytes per host.
-- **CI:** `lint.yml` also covers `proxy/` (shellcheck, hadolint, StoreID helper tests) and runs
-  `squid -k parse` on the rendered template inside the built image.
+- **CI:** `lint.yml` also covers `proxy/` (shellcheck, hadolint, StoreID helper tests; done).
+  `proxy-image-check.yml` builds the image and runs `entrypoint.sh check` (`squid -k parse` on the
+  rendered template) with a throwaway CA generated by `openssl` in the job; it also confirms that
+  `cache_dir aufs` is supported by the Ubuntu build (fallback: `ufs`).
+- **Acceptance scripts:** every step ships `scripts/check-phase7.sh <part>` (read-only, PASS/FAIL with
+  evidence) and, where state changes, `scripts/accept-phase7.sh <scenario>`; reports go to `/tmp`, hold
+  no tokens or key material, and never print `docker inspect` output of slot containers.
 
 Security requirements: the proxy is part of the trusted core, so a compromise must stay contained.
 Container hardening as above; clients restricted to `172.31.0.0/24`; ports 80 and 443 only, `CONNECT`
@@ -374,8 +395,8 @@ Acceptance (human, on the real host):
    name-constraint violation.
 4. Running the same workflow twice: the second run shows hits for artifact downloads in
    `proxy-stats.sh`, and the job's `rx_bytes` drops accordingly.
-5. `MISE_LOG_HTTP=1 mise install` works through the proxy; Node, pip, cargo and Java downloads from
-   allowlisted hosts succeed with the local CA.
+5. `MISE_LOG_HTTP=1 mise install` works through the proxy; Node, pip, cargo and mise's own JDK
+   downloads from allowlisted hosts succeed with the local CA (Maven and Gradle do not use the proxy).
 6. Stopping `runners-proxy`: the next jobs start in degraded mode, succeed, and log a warning.
 7. `docker inspect runners-proxy` shows a non-root user, read-only root filesystem, `CapDrop: ALL`;
    `ca.key` is `0640` root:`<proxy UID>`.
@@ -388,7 +409,11 @@ per IP when unauthenticated. Advice for the private target repos (`docs/proxy.md
 lockfiles with hashes (`mise.lock`, npm integrity, `pip --require-hashes`, Gradle dependency
 verification) so a poisoned cache entry fails verification.
 
-Status: step 1 done in the repo (image sources, StoreID helper, entrypoint, tests; nothing built or run on a host yet). Still to do: CI build, `squid -k parse` and publishing of the proxy image; CA rotation script and timer; `runners-proxy.service`, `install.sh` and config; slot wiring and the runner image entrypoint; `proxy-stats.sh`, `check-phase7.sh`, `docs/proxy.md`.
+Status: step 1 sources are in the repo (image, StoreID helper, entrypoint, tests; nothing built or run
+on a host yet). Plan, one reviewable step each, with its check script: (0) docs and design fixes, done;
+(1) proxy image CI and publishing, plus the `Authorization` cache rule; (2) CA tooling and its timer;
+(3) `runners-proxy.service`, `install.sh` and config; (4) slot wiring, runner image entrypoint and
+label; (5) `proxy-stats.sh`, the remaining scenarios, `docs/proxy.md`, README link.
 
 ## Conventions
 
