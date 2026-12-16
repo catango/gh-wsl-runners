@@ -155,12 +155,12 @@ Slot count and limits come from config, not code.
 | `scripts/test-proxy.sh` | drafted | Tests of the proxy entrypoint (stub `squid`), the StoreID helper and `ca-rotate.sh` (real `openssl`, including name-constraint violations and the stage/activate/clean-up cycle); later the proxy-service tests; part of `scripts/lint.sh` |
 | `.github/workflows/proxy-image-check.yml`, `.github/workflows/proxy-image-build.yml` | done: ran on GitHub (PR check passed; `proxy-image-build` published and attested the image, 2026-12-16) | PR build-only check of the proxy image (throwaway CA, `entrypoint.sh check`, smoke test) and the publishing workflow (push to `main` on `proxy/**`, weekly, manual; same permissions, smoke test of the pushed digest and attestation as `runner-image-build.yml`) |
 | `scripts/smoke-proxy-image.sh` | done: ran locally against a locally built image (2026-12-16, Squid 7.7) | Proxy image smoke test shared by both workflows: throwaway CA issued by the real `ca-rotate.sh` (name-constrained), a leaf verified for every allowlisted host, hardened start on empty volumes, decrypt vs tunnel, miss then hit, no caching with `Authorization` (negative control run), refused ports |
-| `scripts/check-phase7.sh <part>`, `scripts/accept-phase7.sh <scenario>` | `image` and `ca` done: passed on the real host (2026-12-16; 11 of 11 and 28 of 28); `service` drafted, its probes rehearsed locally against the published image on a `172.31.0.0/24` network, not run on the host; the rest planned | Per step: read-only PASS/FAIL report with evidence (parts `image`, `ca`, `service`, `slots`, `stats`, `all`) and the scenarios that change state (proxied, degraded, cache, mise, rotation); both save a secret-free report under `/tmp` |
+| `scripts/check-phase7.sh <part>`, `scripts/accept-phase7.sh <scenario>` | `image` and `ca` done: passed on the real host (2026-12-16; 11 of 11 and 28 of 28); `service` passed on the host (2026-12-16, after fixing its mount check); the rest planned | Per step: read-only PASS/FAIL report with evidence (parts `image`, `ca`, `service`, `slots`, `stats`, `all`) and the scenarios that change state (proxied, degraded, cache, mise, rotation); both save a secret-free report under `/tmp` |
 | `proxy/squid.conf.template`, `proxy/allowlist/hosts.txt` | reviewed; run in the smoke test (Squid 7.7), not on a host | Squid config (selective client-first bump decided at step 1 from the `CONNECT` host, so leaf certificates name only the requested host and satisfy the CA's name constraints; cache rules, no caching with `Authorization`, pinger off) and the allowlist that drives both the bump/cache ACLs and the CA name constraints |
 | `proxy/Dockerfile`, `proxy/entrypoint.sh` | done: built, smoke-tested, published and pulled on the host (`check-phase7.sh image`, 2026-12-16); not yet run as a service | Proxy image: `ubuntu:26.04` by digest, `squid-openssl`, runs as `proxy`; entrypoint renders the template, initialises ssl_db and cache dir |
 | `proxy/storeid-github-assets.sh` (installed as `storeid-github-assets`; tests in `scripts/test-proxy.sh`, part of `scripts/lint.sh`) | drafted, unit-tested; URL shapes not yet seen on the real host | StoreID helper: query-less cache key for GitHub release-asset URLs only, `ERR` for everything else |
 | `proxy/ca-rotate.sh` (installed as `runners-proxy-ca.sh`), `host/systemd/runners-proxy-ca.{service,timer}` | drafted, unit-tested with real `openssl` and stub `docker`/`systemctl` (`scripts/test-proxy.sh`, `install.sh` parts in `scripts/test-host.sh`); not yet run on a host | Name-constrained CA generation and staged rotation (stage, activate, clean up); `install.sh` issues the first CA once `PROXY_IMAGE` is pinned and enables the daily timer |
-| `host/runners-proxy.sh` (installed as `runners-proxy.sh`), `host/systemd/runners-proxy.service` | drafted, unit-tested with stub `docker` (`scripts/test-host.sh`, `install.sh` `configure_proxy`); not yet run on a host | Runs the hardened proxy container on the runner daemon (refuses with exit 78 an unpinned `PROXY_IMAGE`, a `PROXY_ADDR` outside `172.31.0.x`, a bad cache size, no active CA or an `ca.key` that others can read) |
+| `host/runners-proxy.sh` (installed as `runners-proxy.sh`), `host/systemd/runners-proxy.service` | done: unit-tested with stub `docker` (`scripts/test-host.sh`, `install.sh` `configure_proxy`); runs on the host, `check-phase7.sh service` 39 of 41 on 2026-12-16 (the 2 failures were a bug in the check, fixed) | Runs the hardened proxy container on the runner daemon (refuses with exit 78 an unpinned `PROXY_IMAGE`, a `PROXY_ADDR` outside `172.31.0.x`, a bad cache size, no active CA or an `ca.key` that others can read) |
 | `proxy/proxy-stats.sh`, `docs/proxy.md` | planned | Hit ratio and bytes per host from the journal; setup, acceptance, operations, residual risks and lockfile advice for the private repos |
 
 ## Implementation phases
@@ -427,17 +427,18 @@ ran on GitHub, the image `ghcr.io/<owner>/runner-proxy:2026.12.16` is public and
 `check-phase7.sh image` passed on the real host (11 of 11; the attestation was verified in the dev
 distro, `gh` is not installed in `gh-runners`). Step 2 (CA tooling) is done: merged, deployed, and
 `check-phase7.sh ca` passed 28 of 28 on the host (2026-12-16; CA issued, daily timer enabled). Step 3
-(`runners-proxy.service`) is written and unit-tested locally; it has not run on the host. Its local
-rehearsal (the published image on a `172.31.0.0/24` Docker network, probes as in `check-phase7.sh
-service`) found that the step 1 image does not work with the name-constrained CA: Squid mimicked the
-origin certificate and copied its alternative names. Fixed in `proxy/squid.conf.template` (bump at step 1)
-and covered by the smoke test, which now verifies a leaf for every allowlisted host. That needs a new
-image: after merging, take the new `PROXY_IMAGE` from the `proxy-image-build` job summary and re-pin
-it. Plan, one reviewable step each, with its check script: (0) docs and design fixes, done; (1) proxy
-image CI and publishing, plus the `Authorization` cache rule, done; (2) CA tooling and its timer, done;
-(3) `runners-proxy.service`, `install.sh` and config, written (`check-phase7.sh service`); (4) slot
-wiring, runner image entrypoint and label; (5) `proxy-stats.sh`, the remaining scenarios,
-`docs/proxy.md`, README link.
+(`runners-proxy.service`) is done: merged (PR 25) and running on the host, `check-phase7.sh service`
+passed 39 of 41 (2026-12-16); the two failures were a bug in the check (a bind mount has no volume name,
+which shifted the awk columns), fixed afterwards. Its local rehearsal found that the step 1 image did
+not work with the name-constrained CA: Squid mimicked the origin certificate and copied its alternative
+names. Fixed in `proxy/squid.conf.template` (bump at step 1) and covered by the smoke test, which now
+verifies a leaf for every allowlisted host; the re-pinned image (digest `…2d1a`) passes on the host: all 8
+allowlisted hosts verify, other hosts are tunnelled, a second request is a cache hit, requests with
+`Authorization` are never cached, and the proxy is unreachable from the shared namespace. Plan, one
+reviewable step each, with its check script: (0) docs and design fixes, done; (1) proxy image CI and
+publishing, plus the `Authorization` cache rule, done; (2) CA tooling and its timer, done; (3)
+`runners-proxy.service`, `install.sh` and config, done; (4) slot wiring, runner image entrypoint and
+label; (5) `proxy-stats.sh`, the remaining scenarios, `docs/proxy.md`, README link.
 
 ## Conventions
 
