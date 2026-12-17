@@ -9,7 +9,7 @@
 #                   the allowlist, trust directory, daily timer and installed script, and a full
 #                   issue / stage / activate / clean-up cycle in a temporary directory
 #   service         runners-proxy.service and its container: unit state, hardening (user, read-only root,
-#                   no capabilities, limits, exactly four mounts), published only on the docker0 address
+#                   no capabilities, limits, exactly three mounts), published only on the docker0 address
 #                   and unreachable from the shared WSL namespace, and, with probes run inside the
 #                   `runners` namespace, interception of an allowlisted host, tunnelling of others, a
 #                   cache hit on the second request, no caching with Authorization, a cached package from an apt mirror over
@@ -549,10 +549,9 @@ service_hardening() {
   nmounts=$(grep -c . <<<"$mounts" || true)
   note "mounts (type, volume name, destination, writable):"
   show "$(awk '{ print $1, ($2 == "" ? "-" : $2), $4, $5 }' <<<"$mounts")"
-  if ((nmounts == 4)); then pass 'exactly four mounts'; else fail "$nmounts mounts, expected exactly 4"; fi
+  if ((nmounts == 3)); then pass 'exactly three mounts'; else fail "$nmounts mounts, expected exactly 3"; fi
   if grep -q 'docker.sock' <<<"$mounts"; then fail 'the Docker socket is mounted into the proxy'; else pass 'the Docker socket is not mounted'; fi
   if awk '$1 == "volume" && $2 == "squid-cache" && $4 == "/var/spool/squid" && $5 == "true"' <<<"$mounts" | grep -q .; then pass 'volume squid-cache on /var/spool/squid'; else fail 'squid-cache is not mounted on /var/spool/squid'; fi
-  if awk '$1 == "volume" && $2 == "squid-ssldb" && $4 == "/var/lib/squid/ssl_db" && $5 == "true"' <<<"$mounts" | grep -q .; then pass 'volume squid-ssldb on /var/lib/squid/ssl_db'; else fail 'squid-ssldb is not mounted on /var/lib/squid/ssl_db'; fi
   gen=$(readlink -f "$CA_BASE/active" 2>/dev/null || true)
   src=$(awk '$4 == "/etc/squid/ca" && $5 == "false" { print $3 }' <<<"$mounts")
   if [[ -n $src && $src == "$gen" ]]; then pass 'the active CA generation is mounted read-only on /etc/squid/ca'; else

@@ -22,8 +22,8 @@
 #
 # Rotation (a running job only trusts what its container loaded at start):
 #   stage     new CA issued, its certificate added to trust/        (jobs started from now on trust both)
-#   activate  at least 24 h later, longer than any job: the proxy is stopped, the squid-ssldb volume (leaf
-#             certificates signed by the old CA) is wiped, `active` points to the new CA, the proxy starts
+#   activate  at least 24 h later, longer than any job: the proxy is stopped (its in-memory leaf
+#             certificates, signed by the old CA, go with it), `active` points to the new CA, the proxy starts
 #   cleanup   on the next run: the old certificate leaves trust/, the old key is deleted
 # With no active CA (first issue) or an expired one, nothing needs the old trust, so it activates at once.
 # `auto` starts a rotation when the active CA expires in under 30 days or the allowlist changed.
@@ -35,7 +35,6 @@ set -euo pipefail
 BASE=${PROXY_CA_BASE:-/etc/gh-runners/proxy-ca}
 ALLOWLIST=${PROXY_ALLOWLIST_FILE:-/etc/gh-runners/proxy/hosts.txt}
 PROXY_UNIT=${PROXY_UNIT:-runners-proxy.service}
-SSLDB_VOLUME=${PROXY_SSLDB_VOLUME:-squid-ssldb}
 PROXY_GID=${PROXY_GID:-13}
 # Policy values. The environment overrides exist for the tests (smaller key, shorter waits); the timer
 # unit sets none of them.
@@ -250,29 +249,17 @@ do_stage() {
 # proxy_unit_known: runners-proxy.service is installed (step 3 of Phase 7 installs it)
 proxy_unit_known() { systemctl cat "$PROXY_UNIT" >/dev/null 2>&1; }
 
-# wipe_ssldb: the leaf certificates in squid-ssldb are signed by the old CA. Stops the proxy first
-# (a volume in use cannot be removed). Returns 1 without having changed anything but the proxy's
-# state, which it restores.
+# stop_proxy: Squid keeps the leaf certificates it minted (signed by the old CA) in memory only, so stopping the
+# proxy is what retires them. Returns 1 without having changed anything, so the activation can be retried.
 PROXY_WAS_ACTIVE=0
-wipe_ssldb() {
+stop_proxy() {
   PROXY_WAS_ACTIVE=0
-  docker info >/dev/null 2>&1 || {
-    warn 'the runner Docker daemon is not reachable: activation is postponed'
-    return 1
-  }
   if proxy_unit_known && systemctl is-active --quiet "$PROXY_UNIT"; then
     PROXY_WAS_ACTIVE=1
     systemctl stop "$PROXY_UNIT" || {
       warn "could not stop $PROXY_UNIT"
       return 1
     }
-  fi
-  if docker volume inspect "$SSLDB_VOLUME" >/dev/null 2>&1; then
-    if ! docker volume rm "$SSLDB_VOLUME" >/dev/null; then
-      warn "could not remove the volume $SSLDB_VOLUME"
-      return 1
-    fi
-    log "wiped the volume $SSLDB_VOLUME"
   fi
 }
 
@@ -297,7 +284,7 @@ do_activate() {
   if ((age < MIN_STAGE_SEC && force == 0)); then
     die "the staged CA is only $((age / 3600)) h old; running jobs may not trust it yet. Wait, or use --force for a dry run"
   fi
-  if ! wipe_ssldb; then
+  if ! stop_proxy; then
     restart_proxy
     die 'activation aborted, nothing was changed; it is retried on the next run'
   fi

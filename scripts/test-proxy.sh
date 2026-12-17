@@ -73,7 +73,7 @@ check 'the answer is written before the next line is read (no buffering)' \
 
 
 # --- proxy/entrypoint.sh ----------------------------------------------------------------------
-echo 'proxy/entrypoint.sh (with stub squid and security_file_certgen)'
+echo 'proxy/entrypoint.sh (with a stub squid)'
 ENTRY=$ROOT/proxy/entrypoint.sh
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -86,19 +86,12 @@ case " $* " in
   *' -z '*) mkdir -p "$STUB_CACHE_DIR/00" ;;
 esac
 STUB
-cat >"$T/bin/certgen" <<'STUB'
-#!/usr/bin/env bash
-printf 'certgen %s\n' "$*" >>"$STUB_LOG"
-[[ $1 == -c && $2 == -s ]] || exit 2
-[[ ! -e $3 ]] || exit 3 # like the real tool: it wants to create the directory itself
-mkdir -p "$3/certs" && : >"$3/index.txt" && echo 0 >"$3/size"
-STUB
-chmod +x "$T/bin/squid" "$T/bin/certgen"
+chmod +x "$T/bin/squid"
 
 # ep_reset: fresh inputs and empty volumes
 ep_reset() {
-  rm -rf "$T/ca" "$T/allow" "$T/ssldb" "$T/cache" "$T/run" "$T/log"
-  mkdir -p "$T/ca" "$T/allow" "$T/ssldb" "$T/cache" "$T/run"
+  rm -rf "$T/ca" "$T/allow" "$T/cache" "$T/run" "$T/log"
+  mkdir -p "$T/ca" "$T/allow" "$T/cache" "$T/run"
   : >"$T/ca/ca.pem"
   : >"$T/ca/ca.key"
   printf '# comment\n\nnodejs.org\nregistry.npmjs.org\n' >"$T/allow/hosts.txt"
@@ -109,9 +102,9 @@ ep_reset() {
 ep() {
   rc=0
   out=$(env PROXY_TEMPLATE="$ROOT/proxy/squid.conf.template" PROXY_CONF="$T/run/squid.conf" \
-    PROXY_CA_DIR="$T/ca" PROXY_ALLOWLIST="$T/allow/hosts.txt" PROXY_HTTP_HOSTS="$T/allow/http-hosts.txt" PROXY_SSL_DB="$T/ssldb" \
-    PROXY_CACHE_DIR="$T/cache" PROXY_SCRATCH="$T/run" SQUID_BIN="$T/bin/squid" \
-    CERTGEN_BIN="$T/bin/certgen" STUB_LOG="$T/log" STUB_CACHE_DIR="$T/cache" "$@" "$ENTRY" ${EP_ARG:+"$EP_ARG"} 2>&1) || rc=$?
+    PROXY_CA_DIR="$T/ca" PROXY_ALLOWLIST="$T/allow/hosts.txt" PROXY_HTTP_HOSTS="$T/allow/http-hosts.txt" \
+    PROXY_CACHE_DIR="$T/cache" SQUID_BIN="$T/bin/squid" \
+    STUB_LOG="$T/log" STUB_CACHE_DIR="$T/cache" "$@" "$ENTRY" ${EP_ARG:+"$EP_ARG"} 2>&1) || rc=$?
 }
 epcheck() { EP_ARG=check ep "$@"; }
 logged() { grep -qxF -- "$1" "$T/log"; }
@@ -124,7 +117,7 @@ check 'check mode with valid inputs succeeds' rc_is 0
 check 'the real template is rendered with the default cache size' grep -q '^cache_dir aufs /var/spool/squid 40000 16 256$' "$T/run/squid.conf"
 check 'no placeholder is left in the rendered config' bash -c "! grep -q '\\\${' '$T/run/squid.conf'"
 check 'check mode asks Squid to parse the rendered file' logged "squid -k parse -f $T/run/squid.conf"
-check 'check mode prepares no volumes' bash -c "[[ ! -e '$T/ssldb/index.txt' && -z \$(ls -A '$T/cache') ]]"
+check 'check mode prepares no volumes' bash -c "[[ -z \$(ls -A '$T/cache') ]]"
 ep_reset
 epcheck PROXY_CACHE_MB=1234
 check 'PROXY_CACHE_MB is substituted' grep -q '^cache_dir aufs /var/spool/squid 1234 16 256$' "$T/run/squid.conf"
@@ -168,7 +161,7 @@ for bad in '*.debian.org' '.debian.org' 'Deb.Debian.org' 'deb.debian.org:80' 'de
   epcheck
   check "plain-HTTP mirror entry '$bad' is refused (78)" bash -c "[[ $rc == 78 ]] && grep -q 'line 2' <<<\"$out\""
 done
-check 'the list in the repository passes the entrypoint rules' bash -c "PROXY_TEMPLATE='$ROOT/proxy/squid.conf.template' PROXY_CONF='$T/run/real.conf' PROXY_CA_DIR='$T/ca' PROXY_ALLOWLIST='$T/allow/hosts.txt' PROXY_HTTP_HOSTS='$ROOT/proxy/allowlist/http-hosts.txt' PROXY_SSL_DB='$T/ssldb' PROXY_CACHE_DIR='$T/cache' PROXY_SCRATCH='$T/run' SQUID_BIN='$T/bin/squid' STUB_LOG='$T/log' '$ENTRY' check >/dev/null 2>&1"
+check 'the list in the repository passes the entrypoint rules' bash -c "PROXY_TEMPLATE='$ROOT/proxy/squid.conf.template' PROXY_CONF='$T/run/real.conf' PROXY_CA_DIR='$T/ca' PROXY_ALLOWLIST='$T/allow/hosts.txt' PROXY_HTTP_HOSTS='$ROOT/proxy/allowlist/http-hosts.txt' PROXY_CACHE_DIR='$T/cache' SQUID_BIN='$T/bin/squid' STUB_LOG='$T/log' '$ENTRY' check >/dev/null 2>&1"
 
 # The Squid template: what may be cached
 TPL=$ROOT/proxy/squid.conf.template
@@ -190,25 +183,19 @@ check 'an unknown argument is a config error (78)' rc_is 78
 
 ep_reset
 ep
-check 'a start with empty volumes succeeds' rc_is 0
-check 'the certificate database is created through a fresh directory' logged "certgen -c -s $T/run/ssl_db.init -M 16MB"
-check 'and copied into the volume' bash -c "[[ -f '$T/ssldb/index.txt' && -f '$T/ssldb/size' && -d '$T/ssldb/certs' ]]"
-check 'the scratch directory is cleaned up' bash -c "[[ ! -e '$T/run/ssl_db.init' ]]"
+check 'a start with an empty cache volume succeeds' rc_is 0
+check 'no certificate database is created or mentioned' bash -c "! grep -qi 'certgen\\|ssl_db' '$T/log'"
 check 'the cache structure is created with squid -z' logged "squid -N -z -f $T/run/squid.conf"
 check 'Squid then runs in the foreground' logged "squid -N -f $T/run/squid.conf"
 check 'in that order' bash -c "[[ \$(grep -n 'squid -N -z' '$T/log' | cut -d: -f1) -lt \$(grep -n '^squid -N -f' '$T/log' | cut -d: -f1) ]]"
 : >"$T/log"
 ep
-check 'a second start with filled volumes succeeds' rc_is 0
-check 'it does not recreate the certificate database' bash -c "! grep -q '^certgen' '$T/log'"
+check 'a second start with a filled cache volume succeeds' rc_is 0
 check 'it does not recreate the cache structure' bash -c "! grep -q ' -z ' '$T/log'"
 check 'it still starts Squid' logged "squid -N -f $T/run/squid.conf"
-ep_reset; rm -rf "$T/ssldb"
+ep_reset; rm -rf "$T/cache"
 ep
-check 'a missing certificate volume fails with exit 1' bash -c "[[ $rc == 1 ]] && grep -q 'ssl_db\\|ssldb' <<<\"$out\""
-ep_reset
-ep CERTGEN_BIN=/bin/false
-check 'a failing security_file_certgen fails with exit 1' rc_is 1
+check 'a missing cache volume fails with exit 1' rc_is 1
 
 # --- proxy/ca-rotate.sh (real openssl, stub docker and systemctl) ------------------------------------
 echo 'proxy/ca-rotate.sh (real openssl; stub docker and systemctl; RSA 2048 unless stated)'
@@ -218,14 +205,6 @@ mkdir -p "$C/bin"
 cat >"$C/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"$CA_CALLS"
-case "${1:-} ${2:-}" in
-  'info '*) exit "${DOCKER_INFO_RC:-0}" ;;
-  'volume inspect') [[ -f $CA_STATE/volume ]] ;;
-  'volume rm')
-    [[ ${VOL_RM_RC:-0} == 0 ]] || exit "$VOL_RM_RC"
-    rm -f "$CA_STATE/volume"
-    ;;
-esac
 STUB
 cat >"$C/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
@@ -233,7 +212,10 @@ printf 'systemctl %s\n' "$*" >>"$CA_CALLS"
 case ${1:-} in
   cat) [[ -f $CA_STATE/unit ]] ;;
   is-active) [[ -f $CA_STATE/active ]] ;;
-  stop) rm -f "$CA_STATE/active" ;;
+  stop)
+    [[ ${STOP_RC:-0} == 0 ]] || exit "$STOP_RC"
+    rm -f "$CA_STATE/active"
+    ;;
   start) : >"$CA_STATE/active" ;;
 esac
 STUB
@@ -310,7 +292,6 @@ done
 
 # first issue, with the production key size
 ca_reset
-: >"$C/state/volume"
 CAENV=(CA_RSA_BITS=3072)
 ca auto
 okif 'the first run issues and activates a CA' '[[ $rc == 0 && -L $C/base/active && ! -e $C/base/staged ]]'
@@ -334,7 +315,7 @@ okif 'the generation keeps the normalised allowlist' '[[ $(cat "$C/base/gen/$ID/
 okif 'key 0640, certificate 0644, directory 0750' '[[ $(stat -c %a "$C/base/gen/$ID/ca.key") == 640 && $(stat -c %a "$CERT") == 644 && $(stat -c %a "$C/base/gen/$ID") == 750 ]]'
 okif 'trust/ holds exactly the certificate, world-readable' '[[ $(ls "$C/base/trust") == "$ID.crt" && $(stat -c %a "$C/base/trust/$ID.crt") == 644 ]] && cmp -s "$CERT" "$C/base/trust/$ID.crt"'
 okif 'no scratch directory is left behind' '[[ -z $(ls -A "$C/base/gen" | grep -v "^$ID\$" || true) ]]'
-okif 'the first issue wiped the certificate volume' 'calls_has "docker volume rm squid-ssldb"'
+okif 'the first issue never touches Docker' '! grep -q "^docker" "$C/calls"'
 okif 'with no proxy unit installed there is no systemctl stop or start' '! grep -qE "systemctl (stop|start)" "$C/calls"'
 okif 'a leaf for an allowlisted host verifies' 'leaf_verifies nodejs.org'
 okif 'a subdomain of a listed host verifies (a name constraint covers subdomains)' 'leaf_verifies cdn.nodejs.org'
@@ -373,12 +354,11 @@ ca auto
 okif 'after 23 h it still waits' '[[ $rc == 0 && $(aid) == "$OLD" ]] && out_has "wait"'
 ca activate
 okif 'activate by hand before 24 h is refused and points to --force' '[[ $rc == 1 && $(aid) == "$OLD" ]] && out_has -- "--force"'
-: >"$C/state/volume"
 : >"$C/calls"
 CAENV=("CA_NOW=$((NOW + 25 * 3600))")
 ca auto
 okif 'after 25 h the staged CA is activated' '[[ $rc == 0 && $(aid) == "$NEW" && -z $(sid) ]]'
-okif 'the certificate volume was wiped' 'calls_has "docker volume rm squid-ssldb"'
+okif 'the activation does not touch Docker' '! grep -q "^docker" "$C/calls"'
 okif 'the old certificate stays in trust/ for now' '[[ $(ntrust) == 2 ]]'
 okif 'the activated generation records when' 'grep -q "^ACTIVATED_AT=" "$C/base/gen/$NEW/meta"'
 ca auto
@@ -394,13 +374,11 @@ ca auto
 CAENV=("CA_NOW=$((NOW + 25 * 3600))")
 : >"$C/state/unit"
 : >"$C/state/active"
-: >"$C/state/volume"
 : >"$C/calls"
 ca auto
 STOP=$(calls_line 'systemctl stop runners-proxy.service')
-WIPE=$(calls_line 'docker volume rm squid-ssldb')
 START=$(calls_line 'systemctl start runners-proxy.service')
-okif 'with the proxy running: stop, wipe, start, in that order' '[[ -n $STOP && -n $WIPE && -n $START && $STOP -lt $WIPE && $WIPE -lt $START ]]'
+okif 'with the proxy running: stop, then start' '[[ -n $STOP && -n $START && $STOP -lt $START ]]'
 okif 'the proxy runs again and the CA changed' '[[ -f $C/state/active && $(aid) != "$ID" ]]'
 ca auto
 rm -f "$C/state/active"
@@ -420,16 +398,13 @@ CAENV=("CA_NOW=$NOW")
 ca auto
 STAGED=$(sid)
 : >"$C/state/active"
-: >"$C/state/volume"
-CAENV=("CA_NOW=$((NOW + 25 * 3600))" VOL_RM_RC=1)
+: >"$C/state/unit"
+CAENV=("CA_NOW=$((NOW + 25 * 3600))" STOP_RC=1)
 : >"$C/calls"
 ca auto
-okif 'a volume that cannot be removed aborts the activation (exit 1)' '[[ $rc == 1 ]] && out_has "nothing was changed"'
+okif 'a proxy that cannot be stopped aborts the activation (exit 1)' '[[ $rc == 1 ]] && out_has "nothing was changed"'
 okif 'the active and staged CA are unchanged' '[[ $(aid) == "$ID" && $(sid) == "$STAGED" ]]'
-okif 'the proxy that was stopped runs again' '[[ -f $C/state/active ]] && grep -q "systemctl start" "$C/calls"'
-CAENV=("CA_NOW=$((NOW + 25 * 3600))" DOCKER_INFO_RC=1)
-ca auto
-okif 'an unreachable Docker daemon postpones the activation (exit 1)' '[[ $rc == 1 && $(aid) == "$ID" && $(sid) == "$STAGED" ]]'
+okif 'the proxy is still running' '[[ -f $C/state/active ]]'
 CAENV=("CA_NOW=$((NOW + 25 * 3600))")
 ca auto
 okif 'the next run succeeds once the fault is gone' '[[ $rc == 0 && $(aid) == "$STAGED" ]]'

@@ -111,8 +111,7 @@ certificate in `trust/`, no answer from the proxy. To switch the proxy off for a
 **CA rotation.** `runners-proxy-ca.timer` runs daily (`runners-proxy-ca.sh auto`, one step per run) and starts
 a rotation when the active CA expires in under 30 days or the allowlist differs from the one the CA was
 issued for. The steps are *stage* (the new certificate goes into `trust/`, jobs started from now on trust
-both), *activate* at least 24 hours later (the proxy restarts with the new CA, its certificate cache is
-wiped) and *clean up* on the next run (the old certificate leaves `trust/`, the old key is deleted).
+both), *activate* at least 24 hours later (the proxy restarts with the new CA and mints its leaf certificates again) and *clean up* on the next run (the old certificate leaves `trust/`, the old key is deleted).
 `sudo runners-proxy-ca.sh status` shows where it stands; `stage`, `activate` and `cleanup` run a step by
 hand. A job that started before a stage and is still running at the activation does not trust the new CA:
 the 24 hours exist for that, and no job runs that long.

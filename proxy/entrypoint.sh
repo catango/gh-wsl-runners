@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Entrypoint of the caching proxy image (runs as the unprivileged "proxy" user, read-only root
-# filesystem; the writable places are /run/squid (tmpfs) and the two volumes).
+# filesystem; the writable places are /run/squid (tmpfs) and the cache volume).
 #
 #   entrypoint.sh          render the config, prepare the volumes, run Squid in the foreground
 #   entrypoint.sh check    render the config and let Squid parse it, then exit (used by CI)
@@ -9,7 +9,7 @@
 #   /etc/squid/ca/ca.pem, ca.key           active CA (read-only)
 #   /etc/squid/allowlist/hosts.txt         hosts to decrypt and cache (read-only)
 #   /etc/squid/http-cache-hosts.txt        package mirrors cached over plain HTTP (baked into the image)
-#   /var/lib/squid/ssl_db, /var/spool/squid  volumes: generated certificates, cache
+#   /var/spool/squid                       volume: the cache
 # Settings: PROXY_CACHE_MB (default 40000).
 #
 # Exit codes: 0 ok, 1 runtime failure, 78 configuration problem (a restart will not help).
@@ -22,11 +22,8 @@ CONF=${PROXY_CONF:-/run/squid/squid.conf}
 CA_DIR=${PROXY_CA_DIR:-/etc/squid/ca}
 ALLOWLIST=${PROXY_ALLOWLIST:-/etc/squid/allowlist/hosts.txt}
 HTTP_HOSTS=${PROXY_HTTP_HOSTS:-/etc/squid/http-cache-hosts.txt}
-SSL_DB=${PROXY_SSL_DB:-/var/lib/squid/ssl_db}
 CACHE_DIR=${PROXY_CACHE_DIR:-/var/spool/squid}
-SCRATCH=${PROXY_SCRATCH:-/run/squid}
 SQUID=${SQUID_BIN:-/usr/sbin/squid}
-CERTGEN=${CERTGEN_BIN:-/usr/lib/squid/security_file_certgen}
 PROXY_CACHE_MB=${PROXY_CACHE_MB:-40000}
 
 log() { printf 'proxy: %s\n' "$*" >&2; }
@@ -78,21 +75,6 @@ render() {
   fi
 }
 
-# Squid's certificate database. security_file_certgen -c insists on creating the directory itself,
-# and the volume's mount point already exists, so create it in scratch space and copy it over.
-init_ssl_db() {
-  if [[ -n $(ls -A "$SSL_DB" 2>/dev/null) ]]; then
-    return 0
-  fi
-  [[ -d $SSL_DB && -w $SSL_DB ]] || die "$SSL_DB is not a writable directory (volume missing?)"
-  local tmp=$SCRATCH/ssl_db.init
-  rm -rf "$tmp"
-  log 'initialising the certificate database'
-  "$CERTGEN" -c -s "$tmp" -M 16MB >&2 || die 'security_file_certgen could not create the database'
-  cp -a "$tmp"/. "$SSL_DB"/
-  rm -rf "$tmp"
-}
-
 init_cache_dir() {
   if [[ -n $(ls -A "$CACHE_DIR" 2>/dev/null) ]]; then
     return 0
@@ -111,7 +93,6 @@ main() {
       log 'configuration ok'
       ;;
     '')
-      init_ssl_db
       init_cache_dir
       log 'starting squid'
       exec "$SQUID" -N -f "$CONF"

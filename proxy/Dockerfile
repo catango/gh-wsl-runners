@@ -27,12 +27,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # The host mounts files owned by the proxy user's UID (the CA key is root:<UID> 0640), so the UID
-# is part of the contract: fail the build if the base image ever changes it. The two directories
-# are owned by that user so that new named volumes start with usable permissions.
+# is part of the contract: fail the build if the base image ever changes it. The cache directory
+# is owned by that user so that a new named volume starts with usable permissions.
 RUN [ "$(id -u proxy)" = 13 ] \
     && test -x /usr/sbin/squid \
-    && test -x /usr/lib/squid/security_file_certgen \
-    && install -d -o proxy -g proxy -m 0750 /var/spool/squid /var/lib/squid/ssl_db \
+    && install -d -o proxy -g proxy -m 0750 /var/spool/squid \
     && install -d -m 0755 /usr/local/lib/squid /etc/squid/ca /etc/squid/allowlist
 
 COPY squid.conf.template /etc/squid/squid.conf.template

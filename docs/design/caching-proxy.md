@@ -19,7 +19,7 @@ tracks progress). Reviewed drafts: `proxy/squid.conf.template`, `proxy/allowlist
    normalised allowlist, and the proxy container mounts that snapshot (`active/hosts.txt`), not
    `/etc/gh-runners/proxy/hosts.txt`. An allowlist edit takes effect with the rotation it triggers.
 10. CA tooling details: generations in `gen/<id>/` with `active` and `staged` symlinks swapped
-    atomically; an activation that cannot stop the proxy, reach Docker or wipe `squid-ssldb` changes
+    atomically; an activation that cannot stop the proxy changes
     nothing and is retried; with no active or an expired CA the staged or a fresh CA is activated at
     once; the CA is only issued (and the timer enabled) once `PROXY_IMAGE` is set and pinned.
 11. Squid decides to bump at step 1 (from the host name in the `CONNECT` request), not after a peek.
@@ -48,8 +48,7 @@ tracks progress). Reviewed drafts: `proxy/squid.conf.template`, `proxy/allowlist
     name constraints or a CA without key identifiers produces an error, not a certificate. A request that
     cannot be framed ends the helper (Squid starts a new one). The CA key reaches it only on stdin and
     lives in shell variables and pipes: no file, no log line. The helper keeps no certificates on disk;
-    the `squid-ssldb` volume is initialised and wiped as before but no longer holds anything (removing it
-    is a later clean-up). Squid still caches generated certificates in memory. Verified against the
+    the `squid-ssldb` volume no longer holds anything (removed in amendment 16). Squid still caches generated certificates in memory. Verified against the
     runner image's Python 3.14 with `urllib`, `requests`, `httpx`, `aiohttp`, `pip` and `curl`; the proxy
     smoke test and `check-phase7.sh service` now require strict verification for every decrypted host.
 13. Slot wiring details (step 4). The decision between proxied and degraded mode lives in
@@ -93,6 +92,13 @@ tracks progress). Reviewed drafts: `proxy/squid.conf.template`, `proxy/allowlist
     reloads revalidate (no `ignore-reload`; `override-expire` does not force a revalidation against an
     explicit expiry, which the smoke test showed). The cache has one disk and LRU replacement, so a busy apt
     workload can evict tool binaries earlier; `proxy-stats.sh` shows the volume per host.
+16. The vestigial `squid-ssldb` volume is removed (decided after amendment 15). Since amendment 12 the
+    certificate helper keeps nothing on disk and Squid caches generated certificates in memory only, so the
+    volume held nothing. The image no longer creates `ssl_db`, `runners-proxy.sh` mounts three things (the cache
+    volume, the active CA generation and its `hosts.txt`), and an activation only stops the proxy, repoints
+    `active` and starts it: stopping the proxy is what retires the old leaf certificates. The activation no
+    longer needs Docker. Hosts that ran the earlier image keep an unused `squid-ssldb` volume until it is
+    removed by hand (`docker volume rm squid-ssldb`); the weekly prune keeps named volumes.
 
 ## Goal
 
@@ -128,10 +134,8 @@ public hosts are stored, keyed by URL.
   (public), same rules as the runner image. The host pins it by tag **and** digest in `PROXY_IMAGE`.
 - `entrypoint.sh`:
   1. Render the template into `/run/squid/squid.conf` (substitute `PROXY_CACHE_MB`).
-  2. If `/var/lib/squid/ssl_db` is empty: `security_file_certgen -c -s /var/lib/squid/ssl_db -M 16MB` (the
-     certificate helper no longer uses it, amendment 12).
-  3. If the cache directory is empty: `squid -z -f /run/squid/squid.conf`.
-  4. `exec squid -N -f /run/squid/squid.conf`.
+  2. If the cache directory is empty: `squid -z -f /run/squid/squid.conf`.
+  3. `exec squid -N -f /run/squid/squid.conf`.
   `entrypoint.sh check` renders the template and runs `squid -k parse` (used by CI with a throwaway
   CA; also confirms that `cache_dir aufs` exists in the Ubuntu build, fallback `ufs`).
 - StoreID helper `/usr/local/lib/squid/storeid-github-assets` (no concurrency):
@@ -174,10 +178,10 @@ public hosts are stored, keyed by URL.
   Even a stolen key can then only impersonate allowlisted hosts.
 - **Staged rotation** (a running job only trusts what it loaded at start):
   1. *Stage:* generate the new CA and add its certificate to `trust/`.
-  2. *Activate* (at least 24 h later, longer than any job): stop `runners-proxy`, wipe the
-     `squid-ssldb` volume (it holds leaf certificates signed by the old CA), repoint `active`, start
-     `runners-proxy` again (only if it was running). If the proxy cannot be stopped, Docker is not
-     reachable or the volume cannot be removed, nothing is changed and the proxy is restarted: the
+  2. *Activate* (at least 24 h later, longer than any job): stop `runners-proxy` (the leaf
+     certificates it minted, signed by the old CA, live in its memory only), repoint `active`, start
+     `runners-proxy` again (only if it was running). If the proxy cannot be stopped, nothing is changed
+     and the proxy is restarted: the
      next run retries. The very first issue has no old CA and no job that must keep trusting one, so
      it stages and activates in one run; so does the replacement of an expired CA, or the takeover
      of a staged CA when the active one has expired.
@@ -200,7 +204,7 @@ docker run --name runners-proxy --rm \
   --user proxy --read-only --cap-drop ALL --security-opt no-new-privileges \
   --memory 1g --pids-limit 256 --tmpfs /run/squid:uid=<proxy UID> \
   -e PROXY_CACHE_MB \
-  -v squid-cache:/var/spool/squid -v squid-ssldb:/var/lib/squid/ssl_db \
+  -v squid-cache:/var/spool/squid \
   -v /etc/gh-runners/proxy-ca/active:/etc/squid/ca:ro \
   -v /etc/gh-runners/proxy-ca/active/hosts.txt:/etc/squid/allowlist/hosts.txt:ro \
   -p 172.31.0.1:3128:3128 "$PROXY_IMAGE"

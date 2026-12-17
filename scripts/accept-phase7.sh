@@ -24,7 +24,7 @@
 #              MISE_LOG_HTTP=1, then Node's own TLS (NODE_EXTRA_CA_CERTS) and `npm pack` reach the npm
 #              registry through the proxy. Takes several minutes and leaves the downloads in the cache.
 #   rotation   (acceptance 9) A rehearsal of the staged CA rotation on a throwaway second proxy
-#              (port 3129, own volumes) with a throwaway CA under the report directory: stage, start a
+#              (port 3129, own cache volume) with a throwaway CA under the report directory: stage, start a
 #              long-running client that trusts both CAs, activate the new CA under it, clean up. The
 #              client must see no failed request and switch from the old CA to the new one without a
 #              restart. The live proxy, the real CA and the slots are not touched. (The 24 h gap
@@ -499,7 +499,6 @@ scenario_mise() {
 ROT_PROXY=gh-accept-rot-proxy
 ROT_CLIENT=gh-accept-rot-client
 ROT_CACHE_VOL=gh-accept-rot-cache
-ROT_SSLDB_VOL=gh-accept-rot-ssldb
 ROT_ADDR=172.31.0.1:3129
 ROT_UNIT=gh-accept-rotation-none.service # not a real unit: ca-rotate.sh then leaves the systemd side alone
 ROT_DIR=''
@@ -519,9 +518,8 @@ done
 echo 'loop.done=1'
 EOF
 
-rot_ca() { # ca-rotate.sh on the throwaway base, with the throwaway volume and no systemd unit
-  PROXY_CA_BASE=$ROT_DIR/ca PROXY_ALLOWLIST_FILE=$CONFIG_DIR/proxy/hosts.txt PROXY_UNIT=$ROT_UNIT \
-    PROXY_SSLDB_VOLUME=$ROT_SSLDB_VOL "$REPO_DIR/proxy/ca-rotate.sh" "$@"
+rot_ca() { # ca-rotate.sh on the throwaway base, with no systemd unit
+  PROXY_CA_BASE=$ROT_DIR/ca PROXY_ALLOWLIST_FILE=$CONFIG_DIR/proxy/hosts.txt PROXY_UNIT=$ROT_UNIT "$REPO_DIR/proxy/ca-rotate.sh" "$@"
 }
 rot_gen() { basename "$(readlink -f "$ROT_DIR/ca/$1" 2>/dev/null)"; } # rot_gen active|staged: the generation id
 rot_cn() { # rot_cn ID: the common name suffix of a generation's certificate (public part only)
@@ -535,7 +533,7 @@ rot_proxy_start() { # runs host/runners-proxy.sh, the script of the live unit, w
   (
     load_env "$RUNNERS_ENV"
     export PROXY_ADDR=$ROT_ADDR PROXY_CA_BASE=$ROT_DIR/ca PROXY_CONTAINER_NAME=$ROT_PROXY \
-      PROXY_CACHE_VOLUME=$ROT_CACHE_VOL PROXY_SSLDB_VOLUME=$ROT_SSLDB_VOL PROXY_CACHE_MB=200
+      PROXY_CACHE_VOLUME=$ROT_CACHE_VOL PROXY_CACHE_MB=200
     exec "$REPO_DIR/host/runners-proxy.sh"
   ) >>"$ROT_DIR/proxy.log" 2>&1 &
   ROT_PID=$!
@@ -550,7 +548,7 @@ rot_teardown() { # idempotent; does nothing when the scenario never started
   [[ -n $ROT_DIR ]] || return 0
   docker rm -f "$ROT_CLIENT" "$ROT_PROXY" >/dev/null 2>&1 || true
   if [[ -n $ROT_PID ]]; then wait "$ROT_PID" 2>/dev/null || true; fi
-  docker volume rm -f "$ROT_CACHE_VOL" "$ROT_SSLDB_VOL" >/dev/null 2>&1 || true
+  docker volume rm -f "$ROT_CACHE_VOL" >/dev/null 2>&1 || true
   rm -rf "${ROT_DIR:?}"
   ROT_DIR=''
   ROT_PID=''
@@ -612,7 +610,7 @@ scenario_rotation() {
   fi
   if grep -q '^entrypoint: proxy: trusting 2 ' < <(docker logs "$ROT_CLIENT" 2>&1); then pass 'its entrypoint installed both certificates'; else fail 'its entrypoint did not report trusting 2 certificates'; fi
 
-  section 'Activation under the running client (proxy stopped, its certificate cache wiped, second CA active, proxy started)'
+  section 'Activation under the running client (proxy stopped, second CA active, proxy started)'
   rot_proxy_stop
   show "$(rot_ca activate --force 2>&1)"
   if [[ $(rot_gen active) == "$b" ]]; then pass 'the second CA is the active one'; else fail 'activation did not make the second CA active'; fi
