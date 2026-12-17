@@ -466,7 +466,9 @@ window the proxy answered 1260 requests; `deb.debian.org` was 1221 of them and 6
 Plain-HTTP apt caching (design amendment 15, PR 33) is done (2026-12-17): the new proxy image
 (`runner-proxy:2026.12.17`) was published, attested (verified) and pinned on the host, `check-phase7.sh image` passed 14 of 14
 and `service` 43 of 43, including a cached package from a listed apt mirror (miss, then hit) and no caching of plain HTTP
-to other hosts. The hit ratio on real job traffic is not measured yet (`proxy/proxy-stats.sh`). A follow-up that was not asked for: the `squid-ssldb` volume is vestigial since
+to other hosts. First real traffic (`proxy-stats.sh`, about 1 h after the rollout): `deb.debian.org` 955 requests, 79.0 % hits,
+567.5 MiB of 723.1 MiB served from the cache; over all hosts 78.5 % of cacheable requests and 75.2 % of the bytes. The window
+includes the acceptance check's own requests. A follow-up that was not asked for: the `squid-ssldb` volume is vestigial since
 design amendment 12.
 
 ## Conventions
