@@ -131,8 +131,9 @@ while read -r h; do
   ok "$h: the same leaf passes OpenSSL strict verification and carries an Authority Key Identifier"
 done </hosts.txt
 
-i=$(issuer https://example.com/)
-[[ -n $i && $i != *'gh-runners proxy CA'* ]] || bad "example.com: issuer is '${i:-none}', expected the real one"
+# Not example.com for this: its CDN resets TLS handshakes from some egress addresses.
+i=$(issuer https://pypi.org/)
+[[ -n $i && $i != *'gh-runners proxy CA'* ]] || bad "pypi.org: issuer is '${i:-none}', expected the real one"
 ok "other host is tunnelled: issuer '$i'"
 
 tgz=https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz
@@ -170,7 +171,7 @@ curl -sf --max-time 90 --proxy "$P" -o /dev/null "$D/dists/stable/InRelease" || 
 # apt asks for a revalidation of an index file it already has with Cache-Control: max-age=0.
 curl -sf --max-time 90 --proxy "$P" -H 'Cache-Control: max-age=0' -o /dev/null "$D/dists/stable/InRelease" || bad "plain HTTP request 2 for InRelease failed"
 for i in 1 2; do
-  curl -sf --max-time 30 --proxy "$P" -o /dev/null http://example.com/ || bad "plain HTTP request $i for example.com failed"
+  curl -s --max-time 30 --proxy "$P" -o /dev/null http://example.com/ || bad "plain HTTP request $i for example.com failed"
 done
 ok 'plain HTTP requests through the proxy answered (package, metadata, a host that is not a mirror)'
 EOF

@@ -5,7 +5,7 @@
 #   proxied    (acceptance 1 and 2) A throwaway container started exactly like a slot's, with the
 #              arguments the real slots/lib/proxy.sh produces (no JIT config, no registration, no
 #              job): the local CA is the issuer for an allowlisted host (nodejs.org) and the real
-#              issuer for another one (example.com), Python (SSL_CERT_FILE and the proxy variables)
+#              issuer for another one (pypi.org), Python (SSL_CERT_FILE and the proxy variables)
 #              reaches an allowlisted host, api.github.com goes direct and never shows in the proxy's
 #              access log, and the inner dockerd has no proxy settings. Changes nothing on the host.
 #   degraded   (acceptance 6) Needs PROXY_ENABLED=true and an idle slot. Stops runners-proxy.service,
@@ -196,7 +196,7 @@ code=$(curl -sv -o /dev/null -m 60 -w '%{http_code}' https://nodejs.org/dist/ind
 echo "probe.allow_rc=$rc"
 echo "probe.allow_code=$code"
 echo "probe.allow_issuer=$(grep -m1 -i 'issuer:' "$e" | sed 's/^.*issuer: *//')"
-code=$(curl -sv -o /dev/null -m 60 -w '%{http_code}' https://example.com 2>"$e") && rc=0 || rc=$?
+code=$(curl -sv -o /dev/null -m 60 -w '%{http_code}' https://pypi.org 2>"$e") && rc=0 || rc=$?
 echo "probe.other_rc=$rc"
 echo "probe.other_code=$code"
 echo "probe.other_issuer=$(grep -m1 -i 'issuer:' "$e" | sed 's/^.*issuer: *//')"
@@ -242,8 +242,8 @@ scenario_proxied() {
   note "allowlisted host (nodejs.org): curl exit $(v allow_rc), HTTP $(v allow_code), issuer: $(v allow_issuer)"
   if [[ $(v allow_rc) == 0 && $(v allow_code) == 200 ]]; then pass 'nodejs.org works through the proxy with the local CA trusted'; else fail 'nodejs.org through the proxy failed'; fi
   if [[ $(v allow_issuer) == *'gh-runners proxy CA'* ]]; then pass 'its certificate is issued by the local proxy CA (acceptance 1)'; else fail 'the issuer is not the local proxy CA'; fi
-  note "other host (example.com): curl exit $(v other_rc), HTTP $(v other_code), issuer: $(v other_issuer)"
-  if [[ $(v other_rc) == 0 && -n $(v other_issuer) && $(v other_issuer) != *'gh-runners proxy CA'* ]]; then pass 'example.com is tunnelled: its real issuer (acceptance 1)'; else fail 'example.com did not show its real issuer'; fi
+  note "other host (pypi.org): curl exit $(v other_rc), HTTP $(v other_code), issuer: $(v other_issuer)"
+  if [[ $(v other_rc) == 0 && -n $(v other_issuer) && $(v other_issuer) != *'gh-runners proxy CA'* ]]; then pass 'pypi.org is tunnelled: its real issuer (acceptance 1)'; else fail 'pypi.org did not show its real issuer'; fi
   note "api.github.com: curl exit $(v github_rc), HTTP $(v github_code)"
   if [[ $(v github_rc) == 0 && $(v github_code) == 200 ]]; then pass 'api.github.com is reachable (NO_PROXY, direct)'; else fail 'api.github.com is not reachable from the container'; fi
   if [[ $before_gh == "$after_gh" ]]; then pass "api.github.com never reached the proxy (access log lines: $before_gh before, $after_gh after) (acceptance 2)"; else

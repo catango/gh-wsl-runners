@@ -489,6 +489,9 @@ SERVICE_CONTAINER=runners-proxy
 CACHE_TEST_URL=https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz
 # A small package on a mirror of the plain-HTTP list (proxy/allowlist/http-hosts.txt, baked into the proxy image).
 APT_TEST_URL=http://deb.debian.org/debian/pool/main/h/hello/hello_2.10-3_amd64.deb
+# A host outside every list, for the tunnelling probe. Not example.com: its CDN resets TLS handshakes from some
+# egress addresses (seen on the real host and in the dev distro, 2026-12-17), which says nothing about the proxy.
+TUNNEL_TEST_HOST=pypi.org
 
 # in_ns CMD...: run CMD inside the `runners` network namespace, where the proxy is published
 in_ns() { nsenter "--net=$NETNS" "$@"; }
@@ -610,14 +613,18 @@ service_behaviour() {
     fi
   done <"$gen/hosts.txt"
 
-  out=$(s_client example.com)
+  out=$(s_client "$TUNNEL_TEST_HOST")
   issuer=$(grep -m1 '^ *i:' <<<"$out" || true)
-  note "example.com (not allowlisted):${issuer:+ $issuer}"
+  note "$TUNNEL_TEST_HOST (not allowlisted):${issuer:+ $issuer}"
   if [[ -n $issuer ]] && ! grep -q 'gh-runners proxy CA' <<<"$issuer" && grep -q 'Verify return code: 0 (ok)' <<<"$out"; then
-    pass 'example.com is tunnelled: the real issuer, verified against the system trust store'
+    pass "$TUNNEL_TEST_HOST is tunnelled: the real issuer, verified against the system trust store"
   else
-    fail 'example.com did not come through with its real certificate'
+    fail "$TUNNEL_TEST_HOST did not come through with its real certificate"
     show "$(grep -E 'Verify return code|verify error|^ *i:|CONNECT|HTTP/' <<<"$out" | head -n 6)"
+    # Control: the same handshake without the proxy. If that fails too, the host is the problem, not the proxy.
+    if ! in_ns timeout 30 openssl s_client -connect "$TUNNEL_TEST_HOST:443" -servername "$TUNNEL_TEST_HOST" </dev/null 2>&1 | grep -q '^ *i:'; then
+      note "control: $TUNNEL_TEST_HOST does not complete a TLS handshake without the proxy either, so this is not a proxy fault"
+    fi
   fi
 
   # A GitHub host outside the allowlist. Not api.github.com: that one is in PROXY_NO_PROXY, so a connection to it
