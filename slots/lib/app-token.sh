@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Prints a GitHub App installation token on stdout (and nothing else there).
 # Signs a short-lived RS256 JWT with the App key, then exchanges it for an installation token,
-# narrowed to GITHUB_REPO when that is set.
+# narrowed to GITHUB_REPO when that is set, and to TOKEN_PERMISSIONS when that is set.
 #
-# Env: GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_KEY_FILE, optional GITHUB_REPO.
+# Env: GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_KEY_FILE, optional GITHUB_REPO and
+# TOKEN_PERMISSIONS (comma separated name:level pairs such as actions:read,administration:read; the
+# token then carries only those permissions, which must be a subset of the App's own).
 # The key file must be readable and not accessible to group/others.
 set -euo pipefail
 SCRIPT_NAME='app-token'
@@ -30,11 +32,18 @@ signature=$(printf '%s' "$unsigned" | openssl dgst -sha256 -sign "$GITHUB_APP_KE
   || die_config 'could not sign the JWT: is GITHUB_APP_KEY_FILE a valid RSA private key?'
 
 API_AUTH="$unsigned.$signature"
-body=''
+body='{}'
 if [[ -n ${GITHUB_REPO:-} ]]; then
   valid_name "$GITHUB_REPO" || die_config 'GITHUB_REPO has an invalid name'
-  body=$(jq -cn --arg repo "$GITHUB_REPO" '{repositories: [$repo]}')
+  body=$(jq -c --arg repo "$GITHUB_REPO" '. + {repositories: [$repo]}' <<<"$body")
 fi
+if [[ -n ${TOKEN_PERMISSIONS:-} ]]; then
+  [[ $TOKEN_PERMISSIONS =~ ^[a-z_]+:(read|write)(,[a-z_]+:(read|write))*$ ]] \
+    || die_config 'TOKEN_PERMISSIONS must look like actions:read,administration:read'
+  body=$(jq -c --arg p "$TOKEN_PERMISSIONS" \
+    '. + {permissions: ($p | split(",") | map(split(":") | {(.[0]): .[1]}) | add)}' <<<"$body")
+fi
+[[ $body != '{}' ]] || body=''
 api POST "/app/installations/$GITHUB_APP_INSTALLATION_ID/access_tokens" "$body"
 api_expect 'installation token request' 201
 
