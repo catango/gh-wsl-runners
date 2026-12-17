@@ -156,6 +156,23 @@ rc=0
 curl -s -o /dev/null --max-time 20 --proxy "$P" --proxytunnel --cacert /ca/ca.pem https://example.com:8443/ 2>/dev/null || rc=$?
 ((rc == 60)) || bad "CONNECT to port 8443 with certificate verification: curl exit $rc, expected 60"
 ok 'CONNECT to a port other than 443 is refused (403), and the local CA does not vouch for example.com'
+
+# apt traffic: plain HTTP to a package mirror on the baked-in list.
+D=http://deb.debian.org/debian
+HELLO=$D/pool/main/h/hello/hello_2.10-3_amd64.deb
+for i in 1 2; do
+  curl -sf --max-time 90 --proxy "$P" -o /dev/null "$HELLO" || bad "plain HTTP request $i for a package from deb.debian.org failed"
+done
+for i in 3 4; do
+  curl -s --max-time 90 --proxy "$P" -H 'Authorization: Bearer smoke' -o /dev/null "$HELLO" || true
+done
+curl -sf --max-time 90 --proxy "$P" -o /dev/null "$D/dists/stable/InRelease" || bad "plain HTTP request 1 for InRelease failed"
+# apt asks for a revalidation of an index file it already has with Cache-Control: max-age=0.
+curl -sf --max-time 90 --proxy "$P" -H 'Cache-Control: max-age=0' -o /dev/null "$D/dists/stable/InRelease" || bad "plain HTTP request 2 for InRelease failed"
+for i in 1 2; do
+  curl -sf --max-time 30 --proxy "$P" -o /dev/null http://example.com/ || bad "plain HTTP request $i for example.com failed"
+done
+ok 'plain HTTP requests through the proxy answered (package, metadata, a host that is not a mirror)'
 EOF
 docker run --rm --network "$net" --user 0 --entrypoint bash \
   -v "$GEN/ca.pem:/ca/ca.pem:ro" -v "$GEN/hosts.txt:/hosts.txt:ro" "$image" -c "$client" _ "$PROXY_IP" \
@@ -174,6 +191,30 @@ printf '  verdicts in request order: %s\n' "${verdicts[*]:-none}"
 [[ ${verdicts[1]} == TCP_HIT || ${verdicts[1]} == TCP_MEM_HIT ]] || fail "second request: ${verdicts[1]}, expected a cache hit"
 for i in 2 3; do
   [[ ${verdicts[i]} != *HIT* ]] || fail "request $((i + 1)) carried an Authorization header and was a ${verdicts[i]}"
+done
+
+step 'access log, apt traffic over plain HTTP: packages are cached, metadata is revalidated, nothing else is cached'
+# verdicts_for PATTERN: the proxy's verdict for each request whose URL ends with PATTERN, in order
+verdicts_for() { docker logs "$name" 2>/dev/null | awk -v p="$1" '$7 ~ p { split($4, r, "/"); print r[1] }'; }
+mapfile -t verdicts < <(verdicts_for 'hello_2\\.10-3_amd64\\.deb$')
+printf '  package verdicts (two plain, two with Authorization): %s\n' "${verdicts[*]:-none}"
+((${#verdicts[@]} == 4)) || fail "expected 4 package lines in the access log, found ${#verdicts[@]}"
+[[ ${verdicts[0]} == TCP_MISS ]] || fail "first package request: ${verdicts[0]}, expected TCP_MISS"
+[[ ${verdicts[1]} == TCP_HIT || ${verdicts[1]} == TCP_MEM_HIT ]] || fail "second package request: ${verdicts[1]}, expected a cache hit"
+for i in 2 3; do
+  [[ ${verdicts[i]} != *HIT* ]] || fail "package request $((i + 1)) carried an Authorization header and was a ${verdicts[i]}"
+done
+mapfile -t verdicts < <(verdicts_for '/dists/stable/InRelease$')
+printf '  InRelease verdicts (a plain request, then one with Cache-Control: max-age=0, as apt sends): %s\n' "${verdicts[*]:-none}"
+((${#verdicts[@]} == 2)) || fail "expected 2 InRelease lines in the access log, found ${#verdicts[@]}"
+[[ ${verdicts[0]} == TCP_MISS ]] || fail "first InRelease request: ${verdicts[0]}, expected TCP_MISS"
+[[ ${verdicts[1]} == TCP_REFRESH_UNMODIFIED || ${verdicts[1]} == TCP_REFRESH_MODIFIED || ${verdicts[1]} == TCP_MISS ]] \
+  || fail "the InRelease request with max-age=0 was answered without asking the mirror: ${verdicts[1]}"
+mapfile -t verdicts < <(docker logs "$name" 2>/dev/null | awk '$7 == "http://example.com/" { split($4, r, "/"); print r[1] }')
+printf '  verdicts for plain http://example.com/ (not a mirror): %s\n' "${verdicts[*]:-none}"
+((${#verdicts[@]} >= 2)) || fail 'expected the example.com requests in the access log'
+for v in "${verdicts[@]}"; do
+  [[ $v != *HIT* ]] || fail "a plain HTTP request to a host outside the mirror list was a $v"
 done
 
 step 'the process still runs as UID 13 and the container is still up'

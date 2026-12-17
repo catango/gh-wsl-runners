@@ -12,7 +12,8 @@
 #                   no capabilities, limits, exactly four mounts), published only on the docker0 address
 #                   and unreachable from the shared WSL namespace, and, with probes run inside the
 #                   `runners` namespace, interception of an allowlisted host, tunnelling of others, a
-#                   cache hit on the second request, no caching with Authorization, refused ports,
+#                   cache hit on the second request, no caching with Authorization, a cached package from an apt mirror over
+#                   plain HTTP and no caching for other plain-HTTP hosts, refused ports,
 #                   free disk. The probes fetch one small public file, which stays in the cache.
 #   slots           the slot wiring (Phase 7 step 4): PROXY_ENABLED, PROXY_ADDR and PROXY_NO_PROXY, the runner
 #                   image label gh-runners.proxy-trust=1, installed slot-run.sh / proxy.sh and the unit
@@ -486,6 +487,8 @@ NETNS=${RUNNERS_NETNS:-/run/netns/runners}
 SERVICE_UNIT=runners-proxy.service
 SERVICE_CONTAINER=runners-proxy
 CACHE_TEST_URL=https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz
+# A small package on a mirror of the plain-HTTP list (proxy/allowlist/http-hosts.txt, baked into the proxy image).
+APT_TEST_URL=http://deb.debian.org/debian/pool/main/h/hello/hello_2.10-3_amd64.deb
 
 # in_ns CMD...: run CMD inside the `runners` network namespace, where the proxy is published
 in_ns() { nsenter "--net=$NETNS" "$@"; }
@@ -645,6 +648,21 @@ service_behaviour() {
   else
     fail "expected 4 log lines for the test requests, found $n"
   fi
+
+  # apt traffic over plain HTTP: a package from a listed mirror is cached (the first request may already be a hit
+  # from an earlier run), a host that is not listed never is.
+  start=$(date +%s)
+  for i in 1 2; do
+    v=$(in_ns curl -sS --max-time 90 --proxy "http://$PROXY_HOST" -o /dev/null -w '%{http_code}' "$APT_TEST_URL" 2>&1 || true)
+    [[ $v == 200 ]] || fail "plain HTTP request $i for $APT_TEST_URL answered '$v'"
+  done
+  for i in 1 2; do in_ns curl -sS --max-time 30 --proxy "http://$PROXY_HOST" -o /dev/null http://example.com/ >/dev/null 2>&1 || true; done
+  sleep 1
+  mapfile -t verdicts < <(docker logs "$SERVICE_CONTAINER" 2>/dev/null | awk -v s="$start" '$1 >= s && $7 ~ /hello_2\.10-3_amd64\.deb$/ { split($4, r, "/"); print r[1] }')
+  note "cache verdicts for the two plain HTTP package requests: ${verdicts[*]:-none}"
+  if ((${#verdicts[@]} == 2)) && [[ ${verdicts[1]} == *HIT* ]]; then pass 'a package from a listed apt mirror is cached over plain HTTP (second request a hit)'; else fail "the second plain HTTP package request was not a cache hit: ${verdicts[*]:-no log line}"; fi
+  mapfile -t verdicts < <(docker logs "$SERVICE_CONTAINER" 2>/dev/null | awk -v s="$start" '$1 >= s && $7 == "http://example.com/" { split($4, r, "/"); print r[1] }')
+  if ((${#verdicts[@]} == 2)) && [[ ${verdicts[0]} != *HIT* && ${verdicts[1]} != *HIT* ]]; then pass 'plain HTTP to a host outside the mirror list is never cached'; else fail "plain HTTP to example.com: ${verdicts[*]:-no log line}"; fi
 
   v=$(in_ns curl -sS --max-time 30 --proxy "http://$PROXY_HOST" -o /dev/null -w '%{http_code}' http://example.com:8080/ 2>&1 || true)
   if [[ $v == 403 ]]; then pass 'a plain request to port 8080 is refused (403)'; else fail "port 8080 answered '$v', expected 403"; fi
