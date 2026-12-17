@@ -1,8 +1,5 @@
 [Unit]
 Description=Advance the caching proxy CA rotation (issue, activate, clean up)
-# docker.service is the runner daemon: activating a new CA wipes the proxy's certificate volume.
-Wants=docker.service
-After=docker.service
 
 [Service]
 Type=oneshot

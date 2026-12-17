@@ -7,7 +7,7 @@
 http_port 3128 ssl-bump tls-cert=/etc/squid/ca/ca.pem tls-key=/etc/squid/ca/ca.key generate-host-certificates=on dynamic_cert_mem_cache_size=16MB
 # Leaf certificates come from our own helper, not from security_file_certgen: Squid's leaves have no
 # Authority Key Identifier, which OpenSSL's strict mode (Python 3.13+ default) rejects. The helper keeps
-# nothing on disk; /var/lib/squid/ssl_db is only initialised by the entrypoint and is otherwise unused.
+# nothing on disk, so there is no certificate database.
 sslcrtd_program /usr/local/lib/squid/sslcrtd-leaf
 sslcrtd_children 4 startup=1 idle=1
 

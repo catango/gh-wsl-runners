@@ -31,7 +31,7 @@ fail() {
 }
 cleanup() {
   docker rm -f "$name" >/dev/null 2>&1 || true
-  docker volume rm -f "$name-cache" "$name-ssldb" >/dev/null 2>&1 || true
+  docker volume rm -f "$name-cache" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
   rm -rf "$TMP"
 }
@@ -77,7 +77,7 @@ docker run --rm "${hardening[@]}" "$image" check 2>&1 | tail -n 3
 step 'start on empty volumes'
 docker network create --subnet "$SUBNET" "$net" >/dev/null
 docker run -d --name "$name" --network "$net" --ip "$PROXY_IP" "${hardening[@]}" \
-  -v "$name-cache:/var/spool/squid" -v "$name-ssldb:/var/lib/squid/ssl_db" "$image" >/dev/null
+  -v "$name-cache:/var/spool/squid" "$image" >/dev/null
 
 # The client is a second container on the same network (so its address is inside 172.31.0.0/24),
 # made from the same image with curl added from the Ubuntu archive. It runs the assertions.

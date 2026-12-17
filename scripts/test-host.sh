@@ -362,12 +362,13 @@ check 'no capabilities and no new privileges' has_args '--cap-drop ALL --securit
 check 'memory 1g and 256 processes at most' has_args '--memory 1g --pids-limit 256'
 check 'a tmpfs for /run/squid owned by the proxy user' has_args '--tmpfs /run/squid:uid=13'
 check 'the cache size is passed on (default 40000)' has_args '-e PROXY_CACHE_MB=40000'
-check 'the cache and certificate volumes are named volumes' has_args '-v squid-cache:/var/spool/squid -v squid-ssldb:/var/lib/squid/ssl_db'
+check 'the cache is a named volume' has_args '-v squid-cache:/var/spool/squid'
+check 'there is no certificate volume' bash -c "! grep -q 'ssl' '$argv'"
 check 'the active CA generation is mounted read-only' has_args "-v $GEN:/etc/squid/ca:ro"
 check 'its allowlist snapshot is the proxy allowlist, read-only' has_args "-v $GEN/hosts.txt:/etc/squid/allowlist/hosts.txt:ro"
 check 'published on the docker0 address only' has_args '-p 172.31.0.1:3128:3128'
 check 'the pinned image is the last argument' test "$(tail -n 1 "$argv")" = "$PROXY_REF"
-check 'there are exactly four mounts' bash -c "[[ \$(grep -cx -- '-v' '$argv') == 4 ]]"
+check 'there are exactly three mounts' bash -c "[[ \$(grep -cx -- '-v' '$argv') == 3 ]]"
 check 'no Docker socket, host network, privileged mode or added capability' bash -c "! grep -qE '^(--network|--net|--pid|--ipc|--uts|--privileged|--cap-add|--device)(=|$)|docker.sock' '$argv'"
 reset
 pr PROXY_IMAGE="$PROXY_REF" PROXY_CACHE_MB=1234 PROXY_ADDR=172.31.0.1:3129
@@ -375,10 +376,10 @@ ARGS=$(tr '\n' ' ' <"$argv")
 check 'PROXY_CACHE_MB is passed on' has_args '-e PROXY_CACHE_MB=1234'
 check 'PROXY_ADDR sets the published host port' has_args '-p 172.31.0.1:3129:3128'
 reset
-pr PROXY_IMAGE="$PROXY_REF" PROXY_ADDR=172.31.0.1:3129 PROXY_CONTAINER_NAME=gh-accept-rot-proxy PROXY_CACHE_VOLUME=gh-accept-rot-cache PROXY_SSLDB_VOLUME=gh-accept-rot-ssldb
+pr PROXY_IMAGE="$PROXY_REF" PROXY_ADDR=172.31.0.1:3129 PROXY_CONTAINER_NAME=gh-accept-rot-proxy PROXY_CACHE_VOLUME=gh-accept-rot-cache
 ARGS=$(tr '\n' ' ' <"$argv")
 check 'a second instance: its own container name' has_args '--rm --name gh-accept-rot-proxy'
-check 'and its own volumes, never the live proxy volumes' has_args '-v gh-accept-rot-cache:/var/spool/squid -v gh-accept-rot-ssldb:/var/lib/squid/ssl_db'
+check 'and its own cache volume, never the live one' has_args '-v gh-accept-rot-cache:/var/spool/squid'
 check 'the live volumes are not used by it' bash -c "! grep -qx -- 'squid-cache:/var/spool/squid' '$argv'"
 for bad in 'a b' '-x' '../x' 'x;y' ''; do
   reset
@@ -391,7 +392,7 @@ for bad in 'a b' '-x' '../x' 'x;y' ''; do
   fi
 done
 reset
-pr PROXY_IMAGE="$PROXY_REF" PROXY_SSLDB_VOLUME='bad name'
+pr PROXY_IMAGE="$PROXY_REF" PROXY_CACHE_VOLUME='bad name'
 check 'a bad volume name is refused (78)' bash -c "[[ $rc == 78 ]] && ! grep -q '^run' '$LOG/docker.calls' 2>/dev/null"
 
 
