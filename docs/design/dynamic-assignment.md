@@ -1,0 +1,255 @@
+# Phase 6 – Demand-based runner assignment
+
+**Status:** proposed design, not yet approved or implemented. `CLAUDE.md` (Phase 6) summarises it
+once approved and tracks progress. Nothing in this document changes the behaviour of a host until a
+slot is switched to `dynamic` mode in its `slot-N.env`.
+
+## Goal
+
+Let the fixed pool of slots serve several private repositories without assigning each slot to one
+repository by hand. A slot takes a job for whichever eligible repository has waited longest, and
+holds nothing while there is no work.
+
+Non-goals: more slots than the memory budget allows, org-level runners or runner groups (personal
+accounts have neither), autoscaling containers, reducing the start latency of a pre-registered slot.
+
+## Why, and what it costs
+
+Static assignment (`GITHUB_REPO` per slot) wastes capacity when load is uneven: a slot pinned to a
+quiet repository idles while another repository queues jobs.
+
+| | Static (today) | Dynamic (this design) |
+|---|---|---|
+| Job pick-up when a slot is free | about 1–2 s (runner already registered, waiting) | one poll interval (default 15 s) plus about 25 s to register and start the container |
+| Idle cost | one container per slot | none: no container, no registration |
+| Utilisation with uneven load | slots pinned to a quiet repo idle | any free slot serves any eligible repo |
+| API usage | none while waiting | a poll every 15 s (conditional requests) |
+| Moving parts | slot scripts | slot scripts, one more service, one more App permission |
+
+Mixed mode is supported and is the intended upgrade path: a slot with `ASSIGNMENT=static` (the
+default) behaves exactly as today, so a latency-sensitive repository keeps a warm slot while the
+others share the dynamic ones.
+
+## Eligibility
+
+A repository is served only when **all** of these hold:
+
+1. It is listed in `RUNNER_REPOS` (comma separated names under `GITHUB_OWNER`). Installing the App on
+   a repository never enables it by itself.
+2. The App installation can access it (`GET /installation/repositories`).
+3. It is private (`private` is `true` in that response).
+
+`repo-guard.sh` still checks (3) before **every** registration, so a repository that turned public
+after the last poll is refused with exit 78 exactly as today. The dispatcher's filter only keeps it
+from being polled. A listed repository that fails 2 or 3 is logged by name in the journal and
+ignored; it never stops the dispatcher.
+
+## Architecture
+
+```
+GitHub API <── runners-dispatcher.service ──> /run/gh-runners/demand.json   (atomic, 0600)
+                                                    │ read under flock
+        gh-runner@N.service (ASSIGNMENT=dynamic) ───┤ claims a repo, writes claims/slot-N
+                                                    ▼
+                  existing path: token → repo-guard → JIT → docker run (one job) → cleanup
+```
+
+### Dispatcher (`runners-dispatcher.service`)
+
+A long-running script, no Docker access and no JIT configs. Hardened unit (`NoNewPrivileges`,
+`ProtectSystem=strict`, `ReadWritePaths=/run/gh-runners`, `PrivateTmp`, `ProtectHome`), `Restart=always`.
+It runs as root only because the App key is root-only.
+
+Tokens, both held in shell variables and refreshed before they expire (about every 50 minutes):
+
+- **Eligibility token:** `permissions: {metadata: read}`, no repository list. Used once at start and
+  hourly for `GET /installation/repositories`.
+- **Poll token:** narrowed to the eligible repositories and to `permissions: {actions: read,
+  administration: read}` (the App must be granted Actions read, see below). This is the only
+  credential the long-lived process holds, and it can neither register runners nor change settings.
+
+Every poll cycle (`ASSIGN_POLL_SEC`, default 15), for each eligible repository:
+
+1. `GET /repos/{r}/actions/runs?status=queued` **and** `?status=in_progress`. Both are needed: a run
+   whose first jobs already run keeps `in_progress` while its later jobs (a matrix, a `needs` chain)
+   are queued, so `status=queued` alone misses them.
+2. For each run that changed, `GET /repos/{r}/actions/runs/{id}/jobs` and keep the jobs that are
+   `status=queued`, have no runner assigned, and whose `labels` are a non-empty subset of
+   `RUNNER_LABELS` (GitHub compares labels case-insensitively). Jobs for GitHub-hosted labels,
+   jobs `waiting` for an environment approval and completed jobs fall out here.
+3. `GET /repos/{r}/actions/runners`: our idle runners are those named
+   `<RUNNER_NAME_PREFIX>-<slot>-<epoch>`, not busy, and either online or created within
+   `RUNNER_IDLE_TIMEOUT_SEC` plus 60 s (a JIT runner shows as offline until its container's listener
+   connects, and must not be forgotten in that window). The epoch in the name is the creation time.
+
+All three use conditional requests (`ETag`, `If-None-Match`); a 304 does not count against the
+primary rate limit. With three repositories that is roughly 10 requests per cycle while idle.
+
+Output, written to a temporary file and renamed so a reader never sees a partial file:
+
+```json
+{"generated_at": 1766000000,
+ "repos": {"repo-a": {"queued": 4, "idle_runners": 1, "oldest_queued_at": 1765999900}}}
+```
+
+Names, counts and timestamps only: no tokens, no job names, no paths. The journal gets one summary
+line per change, not per cycle.
+
+A transient API error keeps the previous snapshot (it ages), logs, and retries with the existing
+backoff (`Retry-After`, capped at 5 minutes). A configuration error (App cannot reach the API,
+permission missing) exits 78 and the unit stays stopped.
+
+### Slot claim (`slots/lib/assign.sh`, called by `slot-run.sh` in dynamic mode)
+
+A dynamic slot has no `GITHUB_REPO`; the mode is explicit (`ASSIGNMENT=dynamic`), so forgetting
+`GITHUB_REPO` can never switch a slot by accident. The slot loops:
+
+1. Take `flock` on `/run/gh-runners/claims.lock`.
+2. Read `demand.json`. If it is older than `ASSIGN_MAX_AGE_SEC` (default 60), release the lock,
+   log a warning (at most once a minute) and wait: the dispatcher is down or the API is failing.
+3. For each repository compute `unmet = queued − idle_runners − live claims`. A claim counts from
+   the moment it is written until a snapshot newer than the claim's registration exists (the
+   runner is then visible through `idle_runners`), or until `CLAIM_TTL_SEC` (default 90) for a slot
+   that died. Claims are files `claims/slot-N` with the repository and two timestamps.
+4. Pick the repository with `unmet > 0` whose oldest queued job is oldest (oldest first across
+   repositories; no per-repository cap in the first version). Write the claim, release the lock,
+   continue into the existing path: installation token narrowed to that repository, `repo-guard.sh`,
+   `jitconfig.sh`, `docker run`. With no candidate: release the lock, sleep 5 s, repeat.
+
+Waiting costs nothing: no container, no registration, no API call from the slot. `GITHUB_REPO` for
+the token narrowing, `slot-N.id` and `slot-cleanup.sh` work unchanged because the claim sets
+`GITHUB_REPO` before the existing code runs.
+
+### Idle timeout
+
+A registered runner whose job was taken by another runner, or cancelled, would wait forever and keep
+its slot away from real work. `slot-run.sh` starts a watchdog, in the same way it already starts the
+env-file deleter, before `exec docker run`:
+
+- After `RUNNER_IDLE_TIMEOUT_SEC` (default 120) it mints a short-lived token and reads
+  `GET /repos/{r}/actions/runners/{id}`.
+- `404` (the runner already removed itself after a job) or `busy: true`: exit, the job runs to its
+  end with no further timeout.
+- `busy: false`: read it once more, then `docker stop` the container. The runner exits idle,
+  `slot-cleanup.sh` removes the registration, systemd starts the slot, which claims again.
+
+Residual race: a job assigned between the second read and the stop is lost with the runner and
+GitHub re-queues or fails it after its own timeout. The window is milliseconds, and the timeout path
+is only reached when the job the claim was made for has gone away, so a job arriving in that window
+is rare. Accepted and documented rather than engineered away.
+
+## Configuration
+
+`config/runners.env.example` gains (all with defaults, none required unless a slot is dynamic):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RUNNER_REPOS` | empty | Eligible repositories (names under `GITHUB_OWNER`), required by dynamic slots and the dispatcher |
+| `ASSIGNMENT` | `static` | `static` or `dynamic`; set per slot in `slot-N.env` |
+| `ASSIGN_POLL_SEC` | 15 | Dispatcher poll interval |
+| `ASSIGN_MAX_AGE_SEC` | 60 | A snapshot older than this is not trusted |
+| `CLAIM_TTL_SEC` | 90 | Lifetime of a claim of a slot that never registered |
+| `RUNNER_IDLE_TIMEOUT_SEC` | 120 | A registered runner that is not busy by then is stopped |
+
+`install.sh` installs and enables `runners-dispatcher.service` only when `RUNNER_REPOS` is set, and
+starts it without ever restarting a running one. `SLOT_COUNT` stays the only thing that decides how
+many slots exist.
+
+## GitHub App permissions
+
+Listing runs and jobs needs **Actions: read**; the App has only Administration today. The permission
+is read-only. Changing it makes GitHub ask the account owner to approve the new permission for the
+installation, which is a manual step in the GitHub UI (`docs/github-app-setup.md` gains it). The
+App key stays as sensitive as before. The dispatcher's token is narrowed to read access, so the
+extra permission does not widen what a stolen poll token can do.
+
+## Security
+
+- Private-only is enforced twice: the eligibility filter and `repo-guard.sh` before every
+  registration. The guard is unchanged and still decides.
+- Isolation between jobs is unchanged: one fresh `--privileged` container per job, destroyed with its
+  Docker state. Jobs of different repositories already run side by side on different slots today, so
+  dynamic assignment adds no new sharing; the registry mirror and the proxy cache stay the only
+  state that survives, with the existing rules.
+- JIT configs never reach the dispatcher or any long-lived process. The slot token stays narrowed to
+  one repository.
+- Eligibility is an explicit list, so a newly created private repository with the App installed does
+  not receive runners until it is added to `RUNNER_REPOS`.
+- `demand.json` and the claims hold repository names and counts only, in the 0700 runtime directory.
+- A dead dispatcher stops dynamic slots from taking work (visible in the journal and in the check
+  script); it cannot make a slot register on an unchecked repository. Static slots are unaffected.
+
+## Failure behaviour
+
+| Failure | Result |
+|---|---|
+| Dispatcher stopped or API down | Snapshot ages past `ASSIGN_MAX_AGE_SEC`; dynamic slots idle with a warning; running jobs unaffected; static slots unaffected |
+| Slot dies after claiming | Claim expires after `CLAIM_TTL_SEC`; the demand is offered to the next slot |
+| Two slots claim at once | Impossible past the lock: the second sees the first's claim in `unmet` |
+| Job cancelled after registration | Idle timeout stops the runner; the slot returns to the pool |
+| Repository turns public | Refused by `repo-guard.sh` (exit 78, slot stops as today); the dispatcher drops it at the next hourly eligibility refresh |
+| Rate limit | 304 responses are free; on a 403/429 the dispatcher backs off per `Retry-After` |
+
+## Verification before implementation (step 1)
+
+Two API behaviours are assumed from documentation and must be confirmed on a real queued workload
+before the dispatcher is built; `scripts/probe-queue.sh` (read-only, prints counts, no names beyond
+the repository you pass) records them:
+
+1. A job that waits on a `needs` dependency or a not yet started matrix entry: its status and
+   whether its run is `queued` or `in_progress`.
+2. A job's `labels` and `runner_id` while queued, for a mix of hosted and self-hosted labels.
+
+If the observed values differ, this document is amended before step 2 starts, as was done for the
+proxy.
+
+## Implementation plan
+
+One reviewable PR per step, each with tests that run in `scripts/lint.sh` and, where it changes the
+host, a check or acceptance script.
+
+1. **Probe and permission:** `scripts/probe-queue.sh`, `docs/github-app-setup.md` (Actions: read),
+   conditional-request support in `common.sh` (`ETag`, 304 as a distinct result), with unit tests.
+2. **Dispatcher:** `slots/lib/dispatcher.sh`, `host/systemd/runners-dispatcher.service`, snapshot
+   format, stub-`curl` tests (queued in an `in_progress` run, hosted jobs ignored, idle-runner
+   accounting including the offline window, stale and public repositories dropped, 304 handling).
+3. **Slot claim and idle timeout:** `slots/lib/assign.sh`, `slot-run.sh` dynamic mode, watchdog,
+   `slot-cleanup.sh` claim removal; tests for the lock (parallel claimers), claim expiry, stale
+   snapshot, oldest-first choice, static mode unchanged.
+4. **Install, checks, docs:** `install.sh` and config, `scripts/check-phase6.sh` (read-only: config
+   shape, permission, unit state, snapshot age and content), `scripts/accept-phase6.sh`,
+   `docs/slots.md` section, `CLAUDE.md` status.
+
+## Acceptance (human, on the real host)
+
+1. `check-phase6.sh`: App permission present, dispatcher active, snapshot fresh, eligible repositories
+   as configured.
+2. `accept-phase6.sh skew`: all queued jobs in one repository, all dynamic slots serve it.
+3. `accept-phase6.sh split`: jobs queued in two repositories, every job runs, oldest first, distinct
+   runner names.
+4. `accept-phase6.sh timeout`: a job is cancelled right after its runner registered; the runner stops
+   within the timeout, no registration is left, the slot serves the next job.
+5. `accept-phase6.sh stale`: stop the dispatcher; dynamic slots idle with the warning, a static slot
+   still serves its repository, restart restores service.
+6. `accept-phase6.sh guard`: a listed public repository is never polled or registered on.
+7. Latency report: median queue-to-start for a dynamic slot against a static one, so the cost in the
+   table above is measured rather than assumed.
+
+## Decisions taken in this design
+
+- Central dispatcher and claim files, not per-slot polling: one set of API calls, no two slots
+  racing for one job.
+- Explicit list and explicit mode, not discovery from the installation and not an implicit mode.
+- Polling, not webhooks: no inbound endpoint and no relay service holding repository events.
+- No fallback to a static repository when the dispatcher is down: a silent fallback hides the fault.
+- No per-repository slot cap and a fixed poll interval in the first version; both are easy to add if
+  the latency report or a starved repository shows the need.
+
+## Not pursued
+
+- The runner scale set API (long-poll, org-level, public preview): rejected earlier, see the
+  decisions table in `CLAUDE.md`.
+- Webhook delivery (`workflow_job` events) through a tunnel or relay: lower latency, but an external
+  dependency and an inbound path. Reconsider only if the measured latency is a problem.
+- Keeping an idle runner registered on the busiest repository: it would need preemption logic for
+  little gain over a static warm slot in mixed mode.
