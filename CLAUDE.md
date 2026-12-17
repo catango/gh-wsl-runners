@@ -77,7 +77,7 @@ A repo-level runner only takes jobs from the repository it registered to.
 
 - **Now (Phase 3): static assignment.** `GITHUB_REPO` in `/etc/gh-runners/runners.env` is the
   default for all slots; `/etc/gh-runners/slot-N.env` overrides it for slot N.
-- **Later, only if needed (Phase 6): demand-based assignment.** See Phase 6.
+- **Later, only if needed (Phase 6): demand-based assignment**, opt-in per slot; static slots stay as they are. See Phase 6.
 
 ### Decisions already made (ask before revisiting)
 
@@ -155,6 +155,7 @@ Slot count and limits come from config, not code.
 | `scripts/test-image-jit.sh`, `docs/runner-image.md` | drafted | Manual image tests: inner dockerd smoke test and an end-to-end run with a JIT config from your own `gh` login |
 | `README.md`, `SECURITY.md`, `.mise.toml`, `.gitattributes` | done | Entry page and doc links, vulnerability reporting, pinned lint tools (keep in step with `scripts/install-lint-tools.sh`), CRLF rule for `*.cmd` |
 | `docs/design/caching-proxy.md` | approved design | Phase 7 design; this file's Phase 7 section summarises it |
+| `docs/design/dynamic-assignment.md` | proposed design | Phase 6 design (demand-based assignment); not implemented |
 | `scripts/test-proxy.sh` | drafted | Tests of the proxy entrypoint (stub `squid`), the StoreID helper, `proxy-stats.sh` and `ca-rotate.sh` (real `openssl`, including name-constraint violations and the stage/activate/clean-up cycle); later the proxy-service tests; part of `scripts/lint.sh` |
 | `.github/workflows/proxy-image-check.yml`, `.github/workflows/proxy-image-build.yml` | done: ran on GitHub (PR check passed; `proxy-image-build` published and attested the image, 2026-12-16) | PR build-only check of the proxy image (throwaway CA, `entrypoint.sh check`, smoke test) and the publishing workflow (push to `main` on `proxy/**`, weekly, manual; same permissions, smoke test of the pushed digest and attestation as `runner-image-build.yml`) |
 | `scripts/smoke-proxy-image.sh` | done: ran locally against a locally built image (2026-12-16, Squid 7.7) | Proxy image smoke test shared by both workflows: throwaway CA issued by the real `ca-rotate.sh` (name-constrained), a leaf verified for every allowlisted host, hardened start on empty volumes, decrypt vs tunnel, miss then hit, no caching with `Authorization` (negative control run), refused ports |
@@ -315,11 +316,15 @@ every job succeeded, including its `docker run --rm hello-world` step. These run
 was enabled: once Phase 4 is accepted, run `sudo scripts/accept-phase3.sh 4b` again to confirm nothing changed
 with the mirror in the path.
 
-**Phase 6 – Demand-based assignment (optional, ask first).** Shared pool across `RUNNER_REPOS`:
-an idle slot polls queued jobs (`GET /repos/{owner}/{repo}/actions/runs?status=queued`, then the
-run's jobs filtered to `status=queued` and matching labels), registers a JIT runner on the repo
-with the oldest matching job, and deregisters it if no job is taken within a timeout. Poll about
-every 15 s per slot with conditional requests (ETag). The private guard still runs per registration.
+**Phase 6 – Demand-based assignment (optional; design proposed, not approved, nothing implemented).** Full design:
+[`docs/design/dynamic-assignment.md`](docs/design/dynamic-assignment.md). Summary: a central
+`runners-dispatcher.service` polls the eligible repositories (`RUNNER_REPOS` ∩ App installation ∩
+private) every 15 s with conditional requests, scanning both queued and in-progress runs for queued
+jobs whose labels match, and writes a demand snapshot. Slots with `ASSIGNMENT=dynamic` claim the repo
+with the oldest unmet job under a lock, then take the existing path (token, `repo-guard.sh`, JIT,
+`docker run`); idle dynamic slots hold no container. A runner not busy after
+`RUNNER_IDLE_TIMEOUT_SEC` is stopped. Needs the App permission Actions: read. Static slots are
+unchanged (mixed mode). The private guard still runs per registration.
 
 **Phase 7 – Caching proxy (complete, 2026-12-16).** Full design:
 [`docs/design/caching-proxy.md`](docs/design/caching-proxy.md); this section is the summary, the
