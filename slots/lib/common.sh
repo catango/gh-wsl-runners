@@ -71,7 +71,12 @@ ensure_workdir() {
 
 # api METHOD PATH [JSON_BODY]
 # Bearer credential comes from the shell variable API_AUTH (never exported). Sets HTTP_STATUS,
-# HTTP_BODY, HTTP_RETRY_AFTER, HTTP_RATE_REMAINING and API_CLASS (ok|transient|config).
+# HTTP_BODY, HTTP_RETRY_AFTER, HTTP_RATE_REMAINING, HTTP_ETAG and API_CLASS
+# (ok|notmodified|transient|config).
+# Conditional requests: when the shell variable API_IF_NONE_MATCH holds an ETag (as returned in
+# HTTP_ETAG by an earlier call), it is sent as If-None-Match and a 304 comes back as API_CLASS
+# notmodified with an empty body. Anything that does not look like an ETag is not sent. A caller that
+# does not use conditional requests never sees notmodified: api_expect treats it as a failure.
 # No redirects are followed: a moved repository is a configuration problem, not something to chase.
 api() {
   local method=$1 path=$2 body=${3:-} hdr resp rc=0
@@ -81,6 +86,9 @@ api() {
     -H 'X-GitHub-Api-Version: 2022-11-28'
     -H 'User-Agent: gh-wsl-runners')
   [[ -z $body ]] || args+=(-H 'Content-Type: application/json' --data-raw "$body")
+  if [[ ${API_IF_NONE_MATCH:-} =~ ^(W\/)?\"[A-Za-z0-9._:+=\/-]+\"$ ]]; then
+    args+=(-H "If-None-Match: $API_IF_NONE_MATCH")
+  fi
   ensure_workdir
   hdr="$WORKDIR/headers"
   : >"$hdr"
@@ -95,8 +103,11 @@ api() {
   fi
   HTTP_RETRY_AFTER=$(awk 'tolower($1) == "retry-after:" { gsub(/\r/, "", $2); v = $2 } END { print v }' "$hdr")
   HTTP_RATE_REMAINING=$(awk 'tolower($1) == "x-ratelimit-remaining:" { gsub(/\r/, "", $2); v = $2 } END { print v }' "$hdr")
+  # shellcheck disable=SC2034 # read by the callers that make conditional requests
+  HTTP_ETAG=$(awk 'tolower($1) == "etag:" { gsub(/\r/, ""); sub(/^[^:]*:[ \t]*/, ""); v = $0 } END { print v }' "$hdr")
   case $HTTP_STATUS in
     2??) API_CLASS=ok ;;
+    304) API_CLASS=notmodified ;;
     000 | 408 | 429 | 5??) API_CLASS=transient ;;
     403)
       # 403 is both "not allowed" and the secondary rate limit.

@@ -156,6 +156,7 @@ Slot count and limits come from config, not code.
 | `README.md`, `SECURITY.md`, `.mise.toml`, `.gitattributes` | done | Entry page and doc links, vulnerability reporting, pinned lint tools (keep in step with `scripts/install-lint-tools.sh`), CRLF rule for `*.cmd` |
 | `docs/design/caching-proxy.md` | approved design | Phase 7 design; this file's Phase 7 section summarises it |
 | `docs/design/dynamic-assignment.md` | proposed design | Phase 6 design (demand-based assignment); not implemented |
+| `scripts/probe-queue.sh`, `examples/runner-smoke/.github/workflows/probe-queue.yml` | Phase 6 step 1: written, unit-tested with stubs (`scripts/test-slots.sh`, mutation-checked); not yet run against GitHub | Read-only probe of the queue API behaviour the dispatcher relies on (queued jobs in in_progress runs, `needs` jobs, labels, 304 and rate limit, App permission with `--app`) and the example workflow that leaves jobs queued on purpose |
 | `scripts/test-proxy.sh` | drafted | Tests of the proxy entrypoint (stub `squid`), the StoreID helper, `proxy-stats.sh` and `ca-rotate.sh` (real `openssl`, including name-constraint violations and the stage/activate/clean-up cycle); later the proxy-service tests; part of `scripts/lint.sh` |
 | `.github/workflows/proxy-image-check.yml`, `.github/workflows/proxy-image-build.yml` | done: ran on GitHub (PR check passed; `proxy-image-build` published and attested the image, 2026-12-16) | PR build-only check of the proxy image (throwaway CA, `entrypoint.sh check`, smoke test) and the publishing workflow (push to `main` on `proxy/**`, weekly, manual; same permissions, smoke test of the pushed digest and attestation as `runner-image-build.yml`) |
 | `scripts/smoke-proxy-image.sh` | done: ran locally against a locally built image (2026-12-16, Squid 7.7) | Proxy image smoke test shared by both workflows: throwaway CA issued by the real `ca-rotate.sh` (name-constrained), a leaf verified for every allowlisted host, hardened start on empty volumes, decrypt vs tunnel, miss then hit, no caching with `Authorization` (negative control run), refused ports |
@@ -325,6 +326,9 @@ with the oldest unmet job under a lock, then take the existing path (token, `rep
 `docker run`); idle dynamic slots hold no container. A runner not busy after
 `RUNNER_IDLE_TIMEOUT_SEC` is stopped. Needs the App permission Actions: read. Static slots are
 unchanged (mixed mode). The private guard still runs per registration.
+Step 1 is written (probe script and workflow, `Actions: read` in `docs/github-app-setup.md`, ETag/304 support in
+`common.sh`, `TOKEN_PERMISSIONS` in `app-token.sh`); the probe runs against a real queued workload are the
+human's (`docs/design/dynamic-assignment.md`, "Verification before implementation").
 
 **Phase 7 – Caching proxy (complete, 2026-12-16).** Full design:
 [`docs/design/caching-proxy.md`](docs/design/caching-proxy.md); this section is the summary, the

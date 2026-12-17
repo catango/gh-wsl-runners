@@ -44,12 +44,16 @@ done
 path=${url#https://api.github.com}
 key="${method}_${path//\//_}"
 echo "$key" >>"$STUB_LOG/curl.keys"
+# The n-th request for the same key prefers $key.<n>.{status,body,headers} (see resp_n in the tests).
+n=$(($(cat "$STUB_LOG/n.$key" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$STUB_LOG/n.$key"
+pick() { if [[ -f $STUB_RESP/$key.$n.$1 ]]; then echo "$STUB_RESP/$key.$n.$1"; else echo "$STUB_RESP/$key.$1"; fi; }
 [[ ! -f $STUB_RESP/$key.fail ]] || exit 7
-[[ -z $hdr ]] || { [[ -f $STUB_RESP/$key.headers ]] && cp "$STUB_RESP/$key.headers" "$hdr" || : >"$hdr"; }
+[[ -z $hdr ]] || { [[ -f $(pick headers) ]] && cp "$(pick headers)" "$hdr" || : >"$hdr"; }
 body=''
-[[ ! -f $STUB_RESP/$key.body ]] || body=$(<"$STUB_RESP/$key.body")
+[[ ! -f $(pick body) ]] || body=$(<"$(pick body)")
 status=599
-[[ ! -f $STUB_RESP/$key.status ]] || status=$(<"$STUB_RESP/$key.status")
+[[ ! -f $(pick status) ]] || status=$(<"$(pick status)")
 printf '%s\n%s' "$body" "$status"
 EOF
 cat >"$STUBS/docker" <<'EOF'
@@ -90,7 +94,14 @@ cat >"$STUBS/nsenter" <<'EOF'
 printf '%s\n' "$*" >>"$STUB_LOG/nsenter.calls"
 exit "${NSENTER_RC:-0}"
 EOF
-chmod +x "$STUBS/curl" "$STUBS/docker" "$STUBS/nsenter"
+cat >"$STUBS/gh" <<'EOF'
+#!/usr/bin/env bash
+# Stands for the gh CLI: only `gh auth token` is used, and it answers with a fake credential.
+[[ ${1:-} == auth && ${2:-} == token ]] || exit 1
+[[ ${GH_STUB_LOGGED_OUT:-0} != 1 ]] || exit 1
+echo ghp_fakeusertoken
+EOF
+chmod +x "$STUBS/curl" "$STUBS/docker" "$STUBS/nsenter" "$STUBS/gh"
 
 openssl genrsa -out "$T/app.pem" 2048 2>/dev/null
 chmod 600 "$T/app.pem"
@@ -122,6 +133,13 @@ resp() {
   printf '%s' "$3" >"$RESP/$key.status"
   printf '%s' "${4:-}" >"$RESP/$key.body"
   [[ -z ${5:-} ]] || printf '%s\r\n' "$5" >"$RESP/$key.headers"
+}
+# resp_n METHOD PATH N STATUS [BODY] [HEADERS]: the answer to the N-th request for that key only
+resp_n() {
+  local key="${1}_${2//\//_}"
+  printf '%s' "$4" >"$RESP/$key.$3.status"
+  printf '%s' "${5:-}" >"$RESP/$key.$3.body"
+  [[ -z ${6:-} ]] || printf '%s\r\n' "$6" >"$RESP/$key.$3.headers"
 }
 reset() {
   rm -rf "$RESP" "$LOG" "$RUN"
@@ -200,6 +218,136 @@ check 'and nothing was sent to GitHub' test ! -e "$LOG/curl.keys"
 reset; set_env; unset GITHUB_APP_ID
 run "$LIB/app-token.sh"
 check 'a missing setting is refused (78)' rc_is 78
+
+reset; set_env; happy_api; TOKEN_PERMISSIONS=actions:read,administration:read run "$LIB/app-token.sh"
+check 'TOKEN_PERMISSIONS narrows the token to those permissions' \
+  test "$(jq -cS . "$LOG/curl.body")" = '{"permissions":{"actions":"read","administration":"read"},"repositories":["r"]}'
+reset; set_env; happy_api; unset GITHUB_REPO; TOKEN_PERMISSIONS=metadata:read run "$LIB/app-token.sh"
+check 'permissions alone leave the repository list out' \
+  test "$(jq -cS . "$LOG/curl.body")" = '{"permissions":{"metadata":"read"}}'
+reset; set_env; happy_api; unset GITHUB_REPO
+run "$LIB/app-token.sh"
+check 'no repository and no permissions: the request has no body' test ! -e "$LOG/curl.body"
+for bad in 'actions' 'actions:admin' 'Actions:read' 'actions:read,' 'actions:read;x:read'; do
+  reset; set_env; happy_api; TOKEN_PERMISSIONS=$bad run "$LIB/app-token.sh"
+  check "TOKEN_PERMISSIONS '$bad' is refused (78) before anything is sent" bash -c "[[ $rc == 78 && ! -e '$LOG/curl.keys' ]]"
+done
+
+# --- common.sh: conditional requests ----------------------------------------------------------
+echo 'common.sh (conditional requests)'
+cond() { # cond PATH: one api call with the caller's API_IF_NONE_MATCH; prints the result variables
+  bash -c '. "$1"; API_AUTH=tok; api GET "$2"; printf "%s|%s|%s|%s|%s\n" "$HTTP_STATUS" "$API_CLASS" "$HTTP_ETAG" "$HTTP_RATE_REMAINING" "$HTTP_BODY"' _ "$LIB/common.sh" "$1"
+}
+reset; resp GET /x 200 'payload' 'etag: "abc123"'
+API_IF_NONE_MATCH='' run cond /x
+check 'an ETag header is returned in HTTP_ETAG' test "$out" = '200|ok|"abc123"||payload'
+check 'without API_IF_NONE_MATCH no conditional header is sent' lacks "$LOG/curl.args" 'If-None-Match'
+reset; resp GET /x 200 'p' 'ETag: W/"weak-1"'
+API_IF_NONE_MATCH='' run cond /x
+check 'a weak ETag and a mixed-case header name are read too' test "$out" = '200|ok|W/"weak-1"||p'
+reset; resp GET /x 304 '' 'etag: "abc123"'
+API_IF_NONE_MATCH='"abc123"' run cond /x
+check 'the ETag goes out as If-None-Match' has "$LOG/curl.args" 'If-None-Match: "abc123"'
+check 'a 304 is class notmodified with an empty body' test "$out" = '304|notmodified|"abc123"||'
+reset; resp GET /x 200 'p' 'x-ratelimit-remaining: 4999'
+API_IF_NONE_MATCH='' run cond /x
+check 'the remaining rate limit is read from the headers' test "$out" = '200|ok||4999|p'
+for bad in 'abc' '"a b"' '"a"'$'\n''X-Evil: 1' '"a" X' '""'; do
+  reset; resp GET /x 200 'p'
+  API_IF_NONE_MATCH=$bad run cond /x
+  check "a value that is not an ETag is not sent: $(printf '%q' "$bad")" lacks "$LOG/curl.args" 'If-None-Match'
+done
+reset; resp GET /x 304 ''
+run bash -c '. "$1"; API_AUTH=tok; api GET /x; api_expect "context" 200' _ "$LIB/common.sh"
+check 'api_expect treats an unexpected 304 as a configuration error (78)' rc_is 78
+
+# --- probe-queue.sh ---------------------------------------------------------------------------
+echo 'probe-queue.sh'
+PROBE=$ROOT/scripts/probe-queue.sh
+RUNS_Q='/repos/o/r/actions/runs?status=queued&per_page=100'
+RUNS_P='/repos/o/r/actions/runs?status=in_progress&per_page=100'
+probe_api() {
+  resp GET /repos/o/r 200 '{"private":true}'
+  # list of queued runs: 1st request plain (remaining 100), 2nd conditional (304, 100), 3rd plain (99)
+  resp_n GET "$RUNS_Q" 1 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' $'etag: "e1"\r\nx-ratelimit-remaining: 100'
+  resp_n GET "$RUNS_Q" 2 304 '' $'etag: "e1"\r\nx-ratelimit-remaining: 100'
+  resp_n GET "$RUNS_Q" 3 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' $'etag: "e1"\r\nx-ratelimit-remaining: 99'
+  resp GET "$RUNS_P" 200 '{"total_count":1,"workflow_runs":[{"id":102}]}'
+  resp GET /repos/o/r/actions/runs/101/jobs?per_page=100 200 \
+    '{"jobs":[{"status":"queued","runner_id":null,"name":"SECRETJOBNAME","labels":["self-hosted","wsl-ubuntu-26.04"]}]}'
+  resp GET /repos/o/r/actions/runs/102/jobs?per_page=100 200 \
+    '{"jobs":[{"status":"in_progress","runner_id":3,"labels":["ubuntu-latest"]},
+              {"status":"queued","runner_id":null,"labels":["self-hosted","probe-queue"]},
+              {"status":"queued","runner_id":9,"labels":["Self-Hosted","wsl-ubuntu-26.04"]}]}'
+  resp GET /repos/o/r/actions/runners?per_page=100 200 \
+    '{"runners":[{"name":"wsl-1-1766000000","status":"online","busy":false},
+                 {"name":"wsl-2-1766000001","status":"offline","busy":false},
+                 {"name":"other-runner","status":"online","busy":true}]}'
+}
+probe_env() {
+  set_env
+  export PROBE_REPORT_DIR=$T/rep RUNNER_LABELS=self-hosted,linux,x64,wsl-ubuntu-26.04
+  rm -rf "$T/rep" && mkdir -p "$T/rep"
+}
+reset; probe_env; probe_api
+run "$PROBE" o/r
+check 'the probe runs through (0)' rc_is 0
+check 'it uses the gh credential, sent to curl on stdin only' bash -c "grep -qF ghp_fakeusertoken '$LOG/curl.stdin' && ! grep -qF ghp_fakeusertoken '$LOG/curl.args'"
+check 'it sends the ETag back as If-None-Match' has "$LOG/curl.args" 'If-None-Match: "e1"'
+check 'queued jobs in in_progress runs are counted and reported as confirmed' has <(printf '%s' "$out") 'queued jobs inside in_progress runs: 2  -> CONFIRMED'
+check 'queued jobs are counted, with the ones matching our labels (case-insensitive)' has <(printf '%s' "$out") 'queued jobs: 3, of which 2 match our labels'
+check 'a queued job with a runner assigned is called out' has <(printf '%s' "$out") 'set on 1 of them'
+check 'the statuses seen are listed' has <(printf '%s' "$out") 'job statuses seen: in_progress, queued'
+check 'a job group line shows run status, job status and label set' has <(printf '%s' "$out") 'run=in_progress job=queued assigned=false matches_ours=false labels=[self-hosted,probe-queue] x1'
+check 'the 304 that cost nothing is confirmed' has <(printf '%s' "$out") 'a 304 did not use up the rate limit, a plain request did: CONFIRMED'
+check 'only our runners are counted, by status and busy' bash -c "grep -qF 'online busy=false x1' <<<\"\$1\" && grep -qF 'offline busy=false x1' <<<\"\$1\" && ! grep -qF 'other-runner' <<<\"\$1\"" _ "$out"
+check 'job names are not printed' lacks <(printf '%s' "$out") SECRETJOBNAME
+check 'no token reaches the output or the report' bash -c "! grep -rqF ghp_fakeusertoken '$T/rep' && ! grep -qF ghp_fakeusertoken <<<\"\$1\"" _ "$out"
+check 'the report file is private' bash -c "[[ \$(stat -c %a '$T/rep'/probe-queue-*.txt) == 600 ]]"
+
+reset; probe_env; probe_api
+resp_n GET "$RUNS_Q" 2 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' 'etag: "e1"'
+run "$PROBE" o/r
+check 'a 200 instead of the 304 is reported as not working as assumed' has <(printf '%s' "$out") 'HTTP 200 instead of 304'
+
+reset; probe_env; probe_api
+resp GET "$RUNS_Q" 200 '{"total_count":0,"workflow_runs":[]}'
+resp GET "$RUNS_P" 200 '{"total_count":0,"workflow_runs":[]}'
+run "$PROBE" o/r
+check 'with nothing queued the report says the questions are not answered' has <(printf '%s' "$out") 'NOT ANSWERED'
+check 'and tells what to do' has <(printf '%s' "$out") 'dispatch the probe-queue workflow'
+
+reset; probe_env; probe_api
+resp GET /repos/o/r/actions/runs/101/jobs?per_page=100 200 '{"jobs":[]}'
+resp GET /repos/o/r/actions/runs/102/jobs?per_page=100 200 '{"jobs":[{"status":"queued","runner_id":null,"labels":["self-hosted","wsl-ubuntu-26.04"]}]}'
+PROBE_MAX_RUNS=1 run "$PROBE" o/r
+check 'PROBE_MAX_RUNS limits the runs looked at' bash -c "grep -qF '1 newest non-completed' <<<\"\$1\" && ! grep -qF 'actions/runs/102' '$LOG/curl.keys'" _ "$out"
+
+reset; probe_env; probe_api
+GH_STUB_LOGGED_OUT=1 run "$PROBE" o/r
+check 'a gh that is not logged in is a configuration error (78)' rc_is 78
+reset; probe_env; probe_api
+run "$PROBE" not-a-repo
+check 'a bad repository argument is a usage error (2)' rc_is 2
+check 'and nothing is sent' test ! -e "$LOG/curl.keys"
+reset; probe_env; probe_api
+run "$PROBE" --app o/r
+check 'without a readable runners.env, --app is refused (78)' rc_is 78
+
+reset; probe_env; probe_api; happy_api
+printf 'GITHUB_APP_ID=12345\nGITHUB_APP_INSTALLATION_ID=42\nGITHUB_APP_KEY_FILE=%s\nRUNNER_LABELS=self-hosted,linux,x64,wsl-ubuntu-26.04\nRUNNER_NAME_PREFIX=wsl\n' "$T/app.pem" >"$T/probe.env"
+unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_KEY_FILE
+RUNNERS_ENV=$T/probe.env run "$PROBE" --app o/r
+check '--app works with the installation token' rc_is 0
+check 'its token is limited to read access for actions, administration and metadata, and to the repository' \
+  test "$(jq -cS . "$LOG/curl.body")" = '{"permissions":{"actions":"read","administration":"read","metadata":"read"},"repositories":["r"]}'
+check '--app does not use the gh credential' lacks "$LOG/curl.stdin" ghp_fakeusertoken
+check '--app reports that the App token worked' has <(printf '%s' "$out") 'App token: Actions read and Administration read worked'
+
+reset; probe_env; probe_api; happy_api
+resp GET "$RUNS_Q" 403 '{"message":"Resource not accessible by integration"}'
+RUNNERS_ENV=$T/probe.env run "$PROBE" --app o/r
+check 'a 403 on the run list names the missing Actions permission (78)' bash -c "[[ $rc == 78 ]] && grep -qF 'Actions: read' <<<\"\$1\"" _ "$out"
 
 # --- repo-guard.sh ----------------------------------------------------------------------------
 echo 'repo-guard.sh'

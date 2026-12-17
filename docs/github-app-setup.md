@@ -12,6 +12,8 @@ GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App*
 - **Webhook:** uncheck **Active**. The runners only make outbound calls.
 - **Repository permissions:** **Administration → Read and write**. Leave everything else at
   *No access* (Metadata read-only is added automatically).
+  Demand-based assignment (Phase 6, `docs/design/dynamic-assignment.md`) also needs **Actions → Read-only**;
+  add it now or later, see [Adding Actions read](#adding-actions-read-phase-6).
 - **Where can this GitHub App be installed?** **Only on this account.**
 
 Create it, note the **App ID**, then **Generate a private key** (downloads a `.pem`).
@@ -33,6 +35,20 @@ sudo install -o root -g root -m 0600 /mnt/c/Users/<you>/Downloads/<app>.pem /etc
 
 Never commit it, copy it into the dev distro, or mount it into a runner container.
 Administration write is a powerful permission; treat this key like an admin password.
+
+## Adding Actions read (Phase 6)
+
+Only needed for demand-based assignment, which lists workflow runs and jobs. Static assignment never
+uses it. The permission is read-only.
+
+1. GitHub → Settings → Developer settings → GitHub Apps → your App → **Permissions & events** →
+   Repository permissions → **Actions → Read-only** → **Save changes**.
+2. GitHub then asks the account owner to accept the new permission for the installation: open the
+   installation page (Settings → Applications → Installed GitHub Apps → your App → Configure, or the
+   link in the email GitHub sends) and **Accept new permissions**. Until you do, the installation keeps
+   the old permissions and the API answers 403 `Resource not accessible by integration`.
+3. Check it inside `gh-runners`: `sudo scripts/probe-queue.sh --app <owner>/<repo>` (see
+   `docs/design/dynamic-assignment.md`) reports a 403 with the missing permission by name.
 
 ## Fill in the config
 

@@ -192,24 +192,42 @@ extra permission does not widen what a stolen poll token can do.
 
 ## Verification before implementation (step 1)
 
-Two API behaviours are assumed from documentation and must be confirmed on a real queued workload
-before the dispatcher is built; `scripts/probe-queue.sh` (read-only, prints counts, no names beyond
-the repository you pass) records them:
+Four behaviours are assumed from documentation and must be confirmed on a real queued workload
+before the dispatcher is built. `scripts/probe-queue.sh` (read-only, no job names, no tokens in its
+report) records them:
 
-1. A job that waits on a `needs` dependency or a not yet started matrix entry: its status and
-   whether its run is `queued` or `in_progress`.
+1. A job that waits on a `needs` dependency or a not yet started matrix entry: its status, whether
+   it is listed at all, and whether its run is `queued` or `in_progress`.
 2. A job's `labels` and `runner_id` while queued, for a mix of hosted and self-hosted labels.
+3. A conditional request (`If-None-Match`) answers 304 and does not use up the rate limit.
+4. With `--app`: the installation token, limited to Actions, Administration and Metadata read and to
+   one repository, can list runs, jobs and runners.
 
-If the observed values differ, this document is amended before step 2 starts, as was done for the
-proxy.
+How to run it:
+
+1. Copy `examples/runner-smoke/.github/workflows/probe-queue.yml` into the private smoke repository
+   and dispatch it. It leaves five self-hosted jobs queued on a label no runner has (a plain job, two
+   `needs` chains and a two-entry matrix) while a hosted job keeps the run `in_progress`. If GitHub
+   lists fewer than 5 jobs besides the hosted one, jobs blocked on `needs` are not listed until their
+   dependency is done, which is right: such jobs are not demand yet, so the dispatcher must not count them.
+2. In the dev distro, with your own gh login: `scripts/probe-queue.sh <owner>/<repo>`.
+3. Inside `gh-runners`, once Actions: read is accepted (`docs/github-app-setup.md`):
+   `sudo scripts/probe-queue.sh --app <owner>/<repo>`.
+4. Cancel the run. To see the offline window of a fresh JIT runner (assumed in the idle-runner
+   accounting above), run the `--app` probe while a slot is starting up.
+
+If the observed values differ from the design, this document is amended before step 2 starts, as was
+done for the proxy.
 
 ## Implementation plan
 
 One reviewable PR per step, each with tests that run in `scripts/lint.sh` and, where it changes the
 host, a check or acceptance script.
 
-1. **Probe and permission:** `scripts/probe-queue.sh`, `docs/github-app-setup.md` (Actions: read),
-   conditional-request support in `common.sh` (`ETag`, 304 as a distinct result), with unit tests.
+1. **Probe and permission:** `scripts/probe-queue.sh` and its `probe-queue` example workflow,
+   `docs/github-app-setup.md` (Actions: read), conditional-request support in `common.sh` (`ETag`, 304
+   as a distinct result) and permission narrowing in `app-token.sh` (`TOKEN_PERMISSIONS`), with unit
+   tests. Status: written; the probe runs on the host and in the dev distro are the human's.
 2. **Dispatcher:** `slots/lib/dispatcher.sh`, `host/systemd/runners-dispatcher.service`, snapshot
    format, stub-`curl` tests (queued in an `in_progress` run, hosted jobs ignored, idle-runner
    accounting including the offline window, stale and public repositories dropped, 304 handling).

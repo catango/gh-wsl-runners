@@ -1,5 +1,7 @@
-# Custom label used only by the smoke-test template in examples/ (a workflow for a PRIVATE repo).
+# Custom labels used only by the templates in examples/ (workflows for a PRIVATE repo): the runner label,
+# and `probe-queue`, which no runner carries so that the probe workflow's jobs stay queued.
 # Workflows in this repository must never use it; scripts/lint.sh enforces that.
 self-hosted-runner:
   labels:
     - wsl-ubuntu-26.04
+    - probe-queue
