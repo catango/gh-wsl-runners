@@ -311,6 +311,15 @@ host, a check or acceptance script.
 3. **Slot claim and idle timeout:** `slots/lib/assign.sh`, `slot-run.sh` dynamic mode, watchdog,
    `slot-cleanup.sh` claim removal; tests for the lock (parallel claimers), claim expiry, stale
    snapshot, oldest-first choice, static mode unchanged.
+   Status: written and unit-tested in `scripts/test-slots.sh` (mutation-checked); not installed or run on a host.
+   Details that the text above leaves open: a claim file is `REPO CLAIMED_AT REGISTERED_AT|-`; the slot marks it
+   registered after the JIT config exists (`assign.sh registered`); a snapshot from more than 60 s in the future is
+   distrusted like an old one; the watchdog is `slots/lib/idle-watchdog.sh` (token narrowed to the repository with
+   `administration:read,metadata:read`, three tries when GitHub cannot be read, `RUNNER_IDLE_RECHECK_SEC` (5) between
+   the two looks; it only gives up, it never stops a runner it could not read); `ASSIGN_WAIT_SEC` (5) is the pause
+   between looks of a waiting slot and `ASSIGN_ATTEMPTS` (0 = wait for ever) exists for tests. The runner name's epoch
+   is taken after the claim, because the dispatcher counts idle runners by it. The watchdog's permission subset is
+   verified by the step 4 acceptance, not yet against GitHub.
 4. **Install, checks, docs:** `install.sh` and config, `scripts/check-phase6.sh` (read-only: config
    shape, permission, unit state, snapshot age and content), `scripts/accept-phase6.sh`,
    `docs/slots.md` section, `CLAUDE.md` status.

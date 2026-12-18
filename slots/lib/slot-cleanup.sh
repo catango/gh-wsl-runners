@@ -25,6 +25,8 @@ id_file="$run_dir/slot-$slot.id"
 
 docker rm -f "gh-runner-$slot" >/dev/null 2>&1 || true
 rm -f "$env_file"
+# Phase 6: the claim of a dynamic slot ends with its life (assign.sh counts it until then).
+rm -f "$run_dir/claims/slot-$slot" "$run_dir/claims/.slot-$slot.tmp"
 
 [[ -f $id_file ]] || exit 0
 read -r repo runner_id <"$id_file" || true

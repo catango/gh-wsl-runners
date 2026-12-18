@@ -156,6 +156,7 @@ Slot count and limits come from config, not code.
 | `README.md`, `SECURITY.md`, `.mise.toml`, `.gitattributes` | done | Entry page and doc links, vulnerability reporting, pinned lint tools (keep in step with `scripts/install-lint-tools.sh`), CRLF rule for `*.cmd` |
 | `docs/design/caching-proxy.md` | approved design | Phase 7 design; this file's Phase 7 section summarises it |
 | `slots/lib/dispatcher.sh`, `host/systemd/runners-dispatcher.service`, `scripts/test-dispatcher.sh` | Phase 6 step 2: written, unit-tested with a stub `curl` that serves ETags (`scripts/test-dispatcher.sh`, mutation-checked, part of `scripts/lint.sh`); not installed or run on a host (`install.sh` does not enable it yet) | Demand dispatcher: eligible repositories (`RUNNER_REPOS` ∩ installation ∩ private), queued jobs and idle runners per repository with conditional requests, atomic `/run/gh-runners/demand.json` (0600), removed on stop; two narrow tokens (`app-token.sh` `TOKEN_REPOSITORIES`); exit 78 for configuration trouble |
+| `slots/lib/assign.sh`, `slots/lib/idle-watchdog.sh`, dynamic mode in `slots/lib/slot-run.sh`, claim removal in `slots/lib/slot-cleanup.sh` | Phase 6 step 3: written, unit-tested with stubs (`scripts/test-slots.sh`, mutation-checked); not run on a host (nothing sets `ASSIGNMENT=dynamic` yet) | `assign.sh claim` waits under `flock` for demand in the dispatcher snapshot (`unmet = queued - idle runners - live claims`, oldest job first, stale snapshot not trusted) and prints the repository; `slot-run.sh` then takes the usual path (guard, JIT) with it; `idle-watchdog.sh` stops a runner that took no job within `RUNNER_IDLE_TIMEOUT_SEC`; static slots unchanged |
 | `docs/design/dynamic-assignment.md` | proposed design | Phase 6 design (demand-based assignment); not implemented |
 | `scripts/probe-queue.sh`, `examples/runner-smoke/.github/workflows/probe-queue.yml` | Phase 6 step 1: written, unit-tested with stubs (`scripts/test-slots.sh`, mutation-checked); not yet run against GitHub | Read-only probe of the queue API behaviour the dispatcher relies on (queued jobs in in_progress runs, `needs` jobs, labels, 304 and rate limit, App permission with `--app`) and the example workflow that leaves jobs queued on purpose |
 | `scripts/test-proxy.sh` | drafted | Tests of the proxy entrypoint (stub `squid`), the StoreID helper, `proxy-stats.sh` and `ca-rotate.sh` (real `openssl`, including name-constraint violations and the stage/activate/clean-up cycle); later the proxy-service tests; part of `scripts/lint.sh` |
@@ -318,7 +319,7 @@ every job succeeded, including its `docker run --rm hello-world` step. These run
 was enabled: once Phase 4 is accepted, run `sudo scripts/accept-phase3.sh 4b` again to confirm nothing changed
 with the mirror in the path.
 
-**Phase 6 – Demand-based assignment (optional; design proposed, not approved; steps 1 and 2 of 4 written, nothing installed on the host).** Full design:
+**Phase 6 – Demand-based assignment (optional; design proposed, not approved; steps 1 to 3 of 4 written, nothing installed on the host).** Full design:
 [`docs/design/dynamic-assignment.md`](docs/design/dynamic-assignment.md). Summary: a central
 `runners-dispatcher.service` polls the eligible repositories (`RUNNER_REPOS` ∩ App installation ∩
 private) every 15 s with conditional requests, scanning both queued and in-progress runs for queued
@@ -330,7 +331,8 @@ unchanged (mixed mode). The private guard still runs per registration.
 Step 1 is written (probe script and workflow, `Actions: read` in `docs/github-app-setup.md`, ETag/304 support in
 `common.sh`, `TOKEN_PERMISSIONS` in `app-token.sh`); the probe runs against a real queued workload are the
 human's (`docs/design/dynamic-assignment.md`, "Verification before implementation").
-Step 2 (dispatcher, unit, tests) is written: `slots/lib/dispatcher.sh` writes the demand snapshot; slots do not read it yet (step 3) and `install.sh` does not enable the unit (step 4).
+Step 2 (dispatcher, unit, tests) is written: `slots/lib/dispatcher.sh` writes the demand snapshot; `slots/lib/assign.sh` (claim under flock), `slots/lib/idle-watchdog.sh` and the `ASSIGNMENT=dynamic` mode of `slot-run.sh` (step 3) read it; `install.sh` and the config example do not know the new settings and the unit is not enabled yet (step 4).
+Step 3 (slot claim, dynamic mode, idle watchdog) is written and unit-tested with stubs; static slots behave as before.
 
 **Phase 7 – Caching proxy (complete, 2026-12-16).** Full design:
 [`docs/design/caching-proxy.md`](docs/design/caching-proxy.md); this section is the summary, the
