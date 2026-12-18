@@ -272,7 +272,7 @@ probe_api() {
   resp_n GET "$RUNS_Q" 1 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' $'etag: "e1"\r\nx-ratelimit-remaining: 100'
   resp_n GET "$RUNS_Q" 2 304 '' $'etag: "e1"\r\nx-ratelimit-remaining: 100'
   resp_n GET "$RUNS_Q" 3 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' $'etag: "e1"\r\nx-ratelimit-remaining: 99'
-  resp GET "$RUNS_P" 200 '{"total_count":1,"workflow_runs":[{"id":102}]}'
+  resp GET "$RUNS_P" 200 '{"total_count":1,"workflow_runs":[{"id":102}]}' 'x-ratelimit-remaining: 100'
   resp GET /repos/o/r/actions/runs/101/jobs?per_page=100 200 \
     '{"jobs":[{"status":"queued","runner_id":null,"name":"SECRETJOBNAME","labels":["self-hosted","wsl-ubuntu-26.04"]}]}'
   resp GET /repos/o/r/actions/runs/102/jobs?per_page=100 200 \
@@ -309,6 +309,18 @@ reset; probe_env; probe_api
 resp_n GET "$RUNS_Q" 2 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' 'etag: "e1"'
 run "$PROBE" o/r
 check 'a 200 instead of the 304 is reported as not working as assumed' has <(printf '%s' "$out") 'HTTP 200 instead of 304'
+
+reset; probe_env; probe_api
+resp_n GET "$RUNS_Q" 2 304 '' 'x-ratelimit-remaining: 99'
+resp_n GET "$RUNS_Q" 3 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' 'x-ratelimit-remaining: 98'
+run "$PROBE" o/r
+check 'a 304 that costs a request is reported as such' has <(printf "%s" "$out") 'a 304 DID use up the rate limit'
+
+reset; probe_env; probe_api
+resp GET "$RUNS_P" 200 '{"total_count":1,"workflow_runs":[{"id":102}]}' 'x-ratelimit-remaining: 90'
+run "$PROBE" o/r
+check 'the 304 is compared with the limit left by the request before it, not by an earlier one' has <(printf "%s" "$out") 'remaining before 90'
+check 'so a 304 at 100 after 90 is not called free' lacks <(printf "%s" "$out") 'a plain request did: CONFIRMED'
 
 reset; probe_env; probe_api
 resp GET "$RUNS_Q" 200 '{"total_count":0,"workflow_runs":[]}'
