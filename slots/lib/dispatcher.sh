@@ -42,15 +42,6 @@ require_env GITHUB_OWNER GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_KEY
 valid_name "$GITHUB_OWNER" || die_config 'GITHUB_OWNER has an invalid name'
 valid_name "$RUNNER_NAME_PREFIX" || die_config 'RUNNER_NAME_PREFIX has an invalid name'
 
-# num NAME DEFAULT MIN: the setting's value, which has to be a number of at least MIN.
-num() {
-  local v=${!1:-$2}
-  if [[ $v =~ ^[0-9]+$ ]] && ((v >= $3)); then
-    printf '%s' "$v"
-  else
-    die_config "$1 must be a number of at least $3"
-  fi
-}
 poll=$(num ASSIGN_POLL_SEC 15 0)
 max_age=$(num ASSIGN_MAX_AGE_SEC 60 1)
 max_runs=$(num ASSIGN_MAX_RUNS 20 1)

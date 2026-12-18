@@ -16,6 +16,8 @@ for tool in jq openssl curl; do
   }
 done
 
+STUB_REAL_SLEEP=$(command -v sleep)
+export STUB_REAL_SLEEP
 STUBS=$T/bin RESP=$T/resp LOG=$T/log RUN=$T/run
 mkdir -p "$STUBS" "$RESP" "$LOG" "$RUN"
 export PATH="$STUBS:$PATH"
@@ -101,7 +103,14 @@ cat >"$STUBS/gh" <<'EOF'
 [[ ${GH_STUB_LOGGED_OUT:-0} != 1 ]] || exit 1
 echo ghp_fakeusertoken
 EOF
-chmod +x "$STUBS/curl" "$STUBS/docker" "$STUBS/nsenter" "$STUBS/gh"
+cat >"$STUBS/sleep" <<'EOF'
+#!/usr/bin/env bash
+# Real sleep, unless STUB_SLEEP_FAST=1: then it only records the request (the idle watchdog tests).
+printf '%s\n' "$*" >>"$STUB_LOG/sleep.calls"
+[[ ${STUB_SLEEP_FAST:-0} != 1 ]] || exit 0
+exec "$STUB_REAL_SLEEP" "$@"
+EOF
+chmod +x "$STUBS/curl" "$STUBS/docker" "$STUBS/nsenter" "$STUBS/gh" "$STUBS/sleep"
 
 openssl genrsa -out "$T/app.pem" 2048 2>/dev/null
 chmod 600 "$T/app.pem"
@@ -624,6 +633,258 @@ check 'without an id file there are no API calls' test ! -e "$LOG/curl.keys"
 reset; set_env; happy_api; printf 'garbage ../../x\n' >"$RUN/slot-1.id"
 run "$LIB/slot-cleanup.sh" 1
 check 'a malformed id file is ignored, with no API calls' test ! -e "$LOG/curl.keys"
+
+
+
+# --- Phase 6: dynamic slots (assign.sh, idle-watchdog.sh, slot-run.sh, slot-cleanup.sh) ---------
+echo 'assign.sh'
+dyn_env() {
+  set_env
+  unset ASSIGNMENT ASSIGN_MAX_AGE_SEC CLAIM_TTL_SEC STUB_SLEEP_FAST RUNNER_IDLE_TIMEOUT_SEC RUNNER_IDLE_RECHECK_SEC
+  export RUNNER_REPOS=ra,rb ASSIGN_WAIT_SEC=0 ASSIGN_ATTEMPTS=1
+}
+nowe() { date +%s; }
+ent() { # ent QUEUED IDLE OLDEST_AGE_SEC
+  printf '{"queued":%s,"idle_runners":%s,"oldest_queued_at":%s}' "$1" "$2" "$(($(nowe) - $3))"
+}
+snap() { # snap AGE_SEC REPOS_JSON   (generated_at = now - AGE)
+  jq -cn --argjson g "$(($(nowe) - $1))" --argjson r "$2" '{generated_at: $g, repos: $r}' >"$RUN/demand.json"
+}
+claim_file() { # claim_file SLOT REPO CLAIMED_AGE REGISTERED_AGE|-
+  mkdir -p "$RUN/claims"
+  printf '%s %s %s\n' "$2" "$(($(nowe) - $3))" "$([[ $4 == - ]] && echo - || echo $(($(nowe) - $4)))" >"$RUN/claims/slot-$1"
+}
+a_claim() { run "$LIB/assign.sh" claim 1; }
+claimed() { rc_is 0 && test "$out" = "$1"; }
+nothing() { rc_is 1 && test -z "$out"; }
+
+reset; dyn_env; snap 1 "{\"ra\":$(ent 2 0 100),\"rb\":$(ent 1 0 500)}"
+a_claim
+check 'claims the repository with the oldest unmet job, name only on stdout' claimed rb
+check 'the claim holds the repository, a time and no registration yet' grep -Eq '^rb [0-9]+ -$' "$RUN/claims/slot-1"
+check 'claim file 0600 in a 0700 directory' test "$(stat -c %a "$RUN/claims/slot-1")/$(stat -c %a "$RUN/claims")" = 600/700
+check 'no API call is made' test ! -e "$LOG/curl.keys"
+
+reset; dyn_env; snap 1 "{\"ra\":$(ent 2 2 500),\"rb\":$(ent 1 0 10)}"
+a_claim
+check 'idle runners cover the demand: the other repository is taken' claimed rb
+reset; dyn_env; snap 1 "{\"ra\":$(ent 2 2 500),\"rb\":$(ent 1 1 10)}"
+a_claim
+check 'nothing unmet: nothing claimed' nothing
+check 'and no claim file is left' test ! -e "$RUN/claims/slot-1"
+reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50),\"rb\":$(ent 1 0 50)}"
+a_claim
+check 'equal age: the first name wins' claimed ra
+reset; dyn_env; snap 1 "{\"ra\":{\"queued\":1,\"idle_runners\":0,\"oldest_queued_at\":null},\"rb\":$(ent 1 0 10)}"
+a_claim
+check 'a repository without an oldest time sorts last' claimed rb
+
+echo 'assign.sh, claims'
+reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50)}"; claim_file 2 ra 10 -
+a_claim
+check 'a live claim of another slot covers the demand' nothing
+reset; dyn_env; snap 1 "{\"ra\":$(ent 2 0 50)}"; claim_file 2 ra 10 -
+a_claim
+check 'a second job is still claimed' claimed ra
+reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50)}"; claim_file 2 ra 100 -
+a_claim
+check 'a claim older than CLAIM_TTL_SEC does not count' claimed ra
+reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50)}"; claim_file 2 ra 100 -; CLAIM_TTL_SEC=200 a_claim
+check 'CLAIM_TTL_SEC is a setting' nothing
+reset; dyn_env; snap 5 "{\"ra\":$(ent 1 0 50)}"; claim_file 2 ra 60 30
+a_claim
+check 'a claim registered before the snapshot was made no longer counts (the runner is in it)' claimed ra
+reset; dyn_env; snap 5 "{\"ra\":$(ent 1 0 50)}"; claim_file 2 ra 6 3
+a_claim
+check 'a claim registered after the snapshot still counts' nothing
+reset; dyn_env; snap 5 "{\"ra\":$(ent 1 0 50)}"; claim_file 2 ra 100 3
+a_claim
+check 'a registered claim also ends at CLAIM_TTL_SEC' claimed ra
+reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50)}"; claim_file 1 ra 5 -
+a_claim
+check 'a slot replaces its own old claim instead of counting it' claimed ra
+reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50)}"; mkdir -p "$RUN/claims"; printf 'garbage\nra x -\n' >"$RUN/claims/slot-2"
+a_claim
+check 'a malformed claim file is ignored' claimed ra
+reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50)}"
+( PATH="$T/slowbin:$PATH"; mkdir -p "$T/slowbin"
+  printf '#!/usr/bin/env bash\n"%s" 0.3\nexec "%s" "$@"\n' "$STUB_REAL_SLEEP" "$(command -v jq)" >"$T/slowbin/jq"; chmod +x "$T/slowbin/jq"
+  ASSIGN_ATTEMPTS=2
+  ( r=0; "$LIB/assign.sh" claim 1 >"$T/c1.out" 2>/dev/null || r=$?; echo $r >"$T/c1.rc" ) &
+  ( r=0; "$LIB/assign.sh" claim 2 >"$T/c2.out" 2>/dev/null || r=$?; echo $r >"$T/c2.rc" ) &
+  wait )
+check 'two slots claiming at once: exactly one gets the single job (the lock)' \
+  test "$(sort "$T/c1.rc" "$T/c2.rc" | tr '\n' ' ')" = '0 1 '
+
+echo 'assign.sh, the snapshot'
+reset; dyn_env; snap 120 "{\"ra\":$(ent 1 0 50)}"
+a_claim
+check 'a snapshot older than ASSIGN_MAX_AGE_SEC is not trusted' nothing
+check 'and the journal says the dispatcher may be down' has <(printf '%s' "$err") 'not current'
+reset; dyn_env; snap 120 "{\"ra\":$(ent 1 0 50)}"; ASSIGN_MAX_AGE_SEC=200 a_claim
+check 'ASSIGN_MAX_AGE_SEC is a setting' claimed ra
+reset; dyn_env; snap -300 "{\"ra\":$(ent 1 0 50)}"
+a_claim
+check 'a snapshot from the future is not trusted' nothing
+reset; dyn_env
+a_claim
+check 'no snapshot: nothing claimed, with a warning' nothing
+check 'the warning names the missing snapshot' has <(printf '%s' "$err") 'no demand snapshot'
+reset; dyn_env; printf 'not json' >"$RUN/demand.json"
+a_claim
+check 'an unreadable snapshot is not trusted' nothing
+check 'and the journal says so' has <(printf '%s' "$err") 'unreadable'
+reset; dyn_env; snap 1 "{\"rc\":$(ent 5 0 50)}"
+a_claim
+check 'a repository outside RUNNER_REPOS is never claimed' nothing
+reset; dyn_env; export RUNNER_REPOS=RA; snap 1 "{\"Ra\":$(ent 1 0 50)}"
+a_claim
+check 'names match without regard to case and keep the snapshot spelling' claimed Ra
+
+echo 'assign.sh, registered and configuration'
+reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50)}"
+a_claim
+claim_file 1 ra 50 -
+before=$(<"$RUN/claims/slot-1")
+run "$LIB/assign.sh" registered 1
+check 'registered adds the registration time and keeps the claim time' bash -c "[[ \$(cut -d' ' -f1,2 '$RUN/claims/slot-1') == \$(cut -d' ' -f1,2 <<<'$before') ]] && grep -Eq '^ra [0-9]+ [0-9]+\$' '$RUN/claims/slot-1'"
+reset; dyn_env
+run "$LIB/assign.sh" registered 1
+check 'registered without a claim only warns' rc_is 0
+for bad in 'RUNNER_REPOS=' 'RUNNER_REPOS=,,' 'RUNNER_REPOS=a/b' 'RUNNER_REPOS=..' 'ASSIGN_MAX_AGE_SEC=0' 'CLAIM_TTL_SEC=x' 'ASSIGN_WAIT_SEC=-1'; do
+  reset; dyn_env; export "${bad%%=*}=${bad#*=}"; snap 1 "{\"ra\":$(ent 1 0 50)}"
+  a_claim
+  check "$bad is refused (78), nothing claimed" bash -c "[[ $rc == 78 && ! -e '$RUN/claims/slot-1' ]]"
+done
+reset; dyn_env
+run "$LIB/assign.sh" claim 'x/../y'
+check 'a bad slot is refused (78)' rc_is 78
+run "$LIB/assign.sh" frobnicate 1
+check 'an unknown mode is refused (78)' rc_is 78
+
+echo 'idle-watchdog.sh'
+wd_env() {
+  dyn_env; happy_api
+  export GITHUB_REPO=other
+  export RUNNER_IDLE_TIMEOUT_SEC=77 RUNNER_IDLE_RECHECK_SEC=3 STUB_SLEEP_FAST=1
+  printf 'o/r 7\n' >"$RUN/slot-1.id"
+  resp GET /repos/o/r/actions/runners/7 200 '{"busy":false,"status":"online"}'
+}
+sleeps() { tr '\n' ' ' <"$LOG/sleep.calls"; }
+stopped() { has "$LOG/docker.calls" 'stop gh-runner-1'; }
+not_stopped() { lacks "$LOG/docker.calls" 'stop gh-runner-1'; }
+getn() { grep -c '^GET__repos_o_r_actions_runners_7$' "$LOG/curl.keys" 2>/dev/null || true; }
+
+reset; wd_env
+run "$LIB/idle-watchdog.sh" 1
+check 'an idle runner is stopped after two looks' stopped
+check 'the timeout, then the recheck delay' test "$(sleeps)" = '77 3 '
+check 'and it exits 0' rc_is 0
+check 'two reads of the runner' test "$(getn)" = 2
+check 'the token is narrowed to the repository with read-only permissions' \
+  bash -c "[[ \$(jq -S -c . <<<\"\$(sed -n 1p '$LOG/curl.body')\") == '{\"permissions\":{\"administration\":\"read\",\"metadata\":\"read\"},\"repositories\":[\"r\"]}' ]]"
+check 'no token in the curl arguments' lacks "$LOG/curl.args" ghs_
+reset; wd_env; resp GET /repos/o/r/actions/runners/7 200 '{"busy":true}'
+run "$LIB/idle-watchdog.sh" 1
+check 'a busy runner is left alone' not_stopped
+check 'after one read' test "$(getn)" = 1
+reset; wd_env; resp GET /repos/o/r/actions/runners/7 404 '{"message":"Not Found"}'
+run "$LIB/idle-watchdog.sh" 1
+check 'a runner that is gone (404) is left alone' not_stopped
+reset; wd_env; resp_n GET /repos/o/r/actions/runners/7 2 200 '{"busy":true}'
+run "$LIB/idle-watchdog.sh" 1
+check 'a runner that took a job between the two looks is left alone' not_stopped
+reset; wd_env; resp GET /repos/o/r/actions/runners/7 500
+run "$LIB/idle-watchdog.sh" 1
+check 'API trouble: nothing is stopped' not_stopped
+check 'three tries, with a pause between' bash -c "[[ \$(tr '\n' ' ' <'$LOG/sleep.calls') == '77 3 3 ' ]]"
+check 'and it still exits 0' rc_is 0
+reset; wd_env; resp_n GET /repos/o/r/actions/runners/7 1 500
+run "$LIB/idle-watchdog.sh" 1
+check 'one failed read is retried and an idle runner is then stopped' stopped
+reset; wd_env; resp POST /app/installations/42/access_tokens 401 '{"message":"Bad credentials"}'
+run "$LIB/idle-watchdog.sh" 1
+check 'a token failure stops nothing' not_stopped
+check 'and asks GitHub nothing' test ! -e "$LOG/curl.args" -o "$(getn)" = 0
+reset; wd_env; rm -f "$RUN/slot-1.id"
+run "$LIB/idle-watchdog.sh" 1
+check 'without an id file there is nothing to watch' bash -c "[[ $rc == 0 && ! -e '$LOG/curl.keys' ]]"
+reset; wd_env; printf 'garbage ../x\n' >"$RUN/slot-1.id"
+run "$LIB/idle-watchdog.sh" 1
+check 'a malformed id file is ignored, with no API calls' bash -c "[[ $rc == 0 && ! -e '$LOG/curl.keys' ]]"
+reset; wd_env; export RUNNER_IDLE_TIMEOUT_SEC=x
+run "$LIB/idle-watchdog.sh" 1
+check 'a bad RUNNER_IDLE_TIMEOUT_SEC is refused (78)' rc_is 78
+
+echo 'slot-run.sh, dynamic mode'
+DLIB=$T/dlib
+rm -rf "$DLIB"
+cp -r "$LIB" "$DLIB"
+cat >"$DLIB/idle-watchdog.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_LOG/watchdog.calls"
+EOF
+chmod +x "$DLIB/idle-watchdog.sh"
+dyn_slot() { # a dynamic slot with demand for r
+  dyn_env; happy_api
+  export ASSIGNMENT=dynamic RUNNER_REPOS=r
+  unset GITHUB_REPO
+  snap 1 "{\"r\":$(ent 1 0 30)}"
+}
+settle_wd() { local _; for _ in $(seq 1 50); do [[ -e $LOG/watchdog.calls ]] && return 0; sleep 0.1; done; return 1; }
+reset; dyn_slot
+run "$DLIB/slot-run.sh" 1
+check 'a dynamic slot with demand runs the job' rc_is 0
+check 'the claimed repository is the one registered on' has "$RUN/slot-1.id" 'o/r 7'
+check 'order: token, guard, JIT (the wait made no API calls)' test "$(tr '\n' ' ' <"$LOG/curl.keys")" \
+  = 'POST__app_installations_42_access_tokens GET__repos_o_r POST__repos_o_r_actions_runners_generate-jitconfig '
+check 'the token is narrowed to the claimed repository' has "$LOG/curl.body" '{"repositories":["r"]}'
+check 'the claim is marked registered' grep -Eq '^r [0-9]+ [0-9]+$' "$RUN/claims/slot-1"
+check 'the idle watchdog is started for the slot' settle_wd
+check 'with the slot number' has "$LOG/watchdog.calls" '1'
+check 'the container is started' has "$LOG/docker.run.argv" gh-runner-1
+check 'the runner name carries the registration time' grep -q '"name":"wsl-1-[0-9]*"' "$LOG/curl.body"
+
+reset; dyn_slot; export GITHUB_REPO=static-default
+run "$DLIB/slot-run.sh" 1
+check 'a dynamic slot ignores the default GITHUB_REPO' bash -c "grep -qx GET__repos_o_r '$LOG/curl.keys' && ! grep -q static-default '$LOG/curl.keys'"
+
+reset; set_env; happy_api; unset ASSIGNMENT
+run "$DLIB/slot-run.sh" 1
+check 'a static slot is unchanged: no claim, no watchdog' bash -c "[[ $rc == 0 && ! -e '$RUN/claims' && ! -e '$LOG/watchdog.calls' ]]"
+
+reset; dyn_slot; snap 1 '{}'
+run "$DLIB/slot-run.sh" 1
+check 'no demand: the slot returns without an API call, a registration or a container' bash -c "[[ $rc == 1 && ! -e '$LOG/curl.keys' ]] && ! grep -q 'run ' '$LOG/docker.calls'"
+reset; dyn_slot; snap 300 "{\"r\":$(ent 1 0 30)}"
+run "$DLIB/slot-run.sh" 1
+check 'a stale snapshot (dispatcher down): the same' bash -c "[[ $rc == 1 && ! -e '$LOG/curl.keys' ]]"
+
+reset; dyn_slot; resp GET /repos/o/r 200 '{"private":false}'
+run "$DLIB/slot-run.sh" 1
+check 'the private guard still decides: a public repository stops the slot (78)' rc_is 78
+check 'it registers nothing' bash -c "! grep -q generate-jitconfig '$LOG/curl.keys'"
+check 'and no watchdog is started' test ! -e "$LOG/watchdog.calls"
+reset; dyn_slot; resp POST /repos/o/r/actions/runners/generate-jitconfig 500
+run "$DLIB/slot-run.sh" 1
+check 'a JIT failure exits 1 and leaves the claim unregistered for cleanup' bash -c "[[ $rc == 1 ]] && grep -Eq '^r [0-9]+ -$' '$RUN/claims/slot-1'"
+
+reset; dyn_slot; export ASSIGNMENT=bogus
+run "$DLIB/slot-run.sh" 1
+check 'an unknown ASSIGNMENT is refused (78) before anything happens' bash -c "[[ $rc == 78 && ! -e '$LOG/curl.keys' ]]"
+reset; dyn_slot; unset RUNNER_REPOS
+run "$DLIB/slot-run.sh" 1
+check 'a dynamic slot needs RUNNER_REPOS (78)' rc_is 78
+reset; set_env; happy_api; unset GITHUB_REPO ASSIGNMENT
+run "$DLIB/slot-run.sh" 1
+check 'a static slot still needs GITHUB_REPO (78)' rc_is 78
+
+echo 'slot-cleanup.sh, claims'
+reset; set_env; happy_api; claim_file 1 r 10 -; claim_file 2 r 10 -; : >"$RUN/claims/.slot-1.tmp"
+run "$LIB/slot-cleanup.sh" 1
+check "cleanup removes the slot's own claim and temp file" test ! -e "$RUN/claims/slot-1" -a ! -e "$RUN/claims/.slot-1.tmp"
+check "and keeps other slots' claims" test -e "$RUN/claims/slot-2"
+unset ASSIGNMENT RUNNER_REPOS ASSIGN_WAIT_SEC ASSIGN_ATTEMPTS STUB_SLEEP_FAST RUNNER_IDLE_TIMEOUT_SEC RUNNER_IDLE_RECHECK_SEC
 
 
 # --- install.sh configure_slots ---------------------------------------------------------------

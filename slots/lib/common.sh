@@ -135,3 +135,14 @@ api_expect() {
   fi
   die_config "$text"
 }
+
+# num NAME DEFAULT MIN: prints the setting's value (or the default); it has to be a number of at
+# least MIN, otherwise the script exits with the configuration code. Call it in $(...).
+num() {
+  local v=${!1:-$2}
+  if [[ $v =~ ^[0-9]+$ ]] && ((v >= $3)); then
+    printf '%s' "$v"
+  else
+    die_config "$1 must be a number of at least $3"
+  fi
+}
