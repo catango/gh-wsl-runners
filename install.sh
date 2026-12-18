@@ -5,6 +5,8 @@
 # Scope so far: network namespace, Docker Engine, runner daemon config (Phase 1); slot scripts,
 # the gh-runner@.service template and enabling slots 1..SLOT_COUNT (Phase 3); the registry mirror
 # and the weekly prune timer (Phase 4); the proxy CA tooling, its timer and the proxy service (Phase 7).
+# Phase 6 (demand-based assignment): the dispatcher unit, started when RUNNER_REPOS is set and at
+# least one slot is dynamic (ASSIGNMENT=dynamic in runners.env or its slot-N.env).
 set -euo pipefail
 
 # --- Pins -------------------------------------------------------------------
@@ -31,9 +33,10 @@ PROXY_ALLOWLIST=$CONFIG_DIR/proxy/hosts.txt
 PROXY_CA_BASE=$CONFIG_DIR/proxy-ca
 PROXY_CA_SCRIPT=/usr/local/sbin/runners-proxy-ca.sh
 PROXY_DEFAULT_CACHE_MB=40000
+# GITHUB_REPO is not in the list: a static slot needs it (checked per slot), a dynamic one does not.
 # Slots are only started when all of these are set (values are not validated beyond the image pin
 # and the key file: the slot scripts do that and refuse loudly).
-SLOT_REQUIRED_SETTINGS=(GITHUB_OWNER GITHUB_REPO GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID
+SLOT_REQUIRED_SETTINGS=(GITHUB_OWNER GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID
   GITHUB_APP_KEY_FILE RUNNER_LABELS RUNNER_NAME_PREFIX RUNNER_IMAGE SLOT_CPUS SLOT_MEMORY)
 # The packaged dockerd command line. host/systemd/docker.service.d/netns.conf repeats it behind
 # nsenter, so a package that changes it must not be picked up silently.
@@ -219,8 +222,18 @@ start_docker() {
 
 # env_value NAME: the last NAME=value in runners.env, with one pair of quotes removed. The file is
 # in systemd EnvironmentFile syntax and is never sourced.
-env_value() {
-  sed -n "s/^$1=//p" "$RUNNERS_ENV" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+env_value_in() {
+  sed -n "s/^$2=//p" "$1" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+env_value() { env_value_in "$RUNNERS_ENV" "$1"; }
+
+# slot_value N NAME: NAME as slot N would see it: slot-N.env wins over runners.env (an empty value
+# counts as unset). Empty when neither sets it.
+slot_value() {
+  local v=''
+  if [[ -f $CONFIG_DIR/slot-$1.env ]]; then v=$(env_value_in "$CONFIG_DIR/slot-$1.env" "$2"); fi
+  [[ -n $v ]] || v=$(env_value "$2")
+  printf '%s' "$v"
 }
 
 # Slot scripts and the unit template. A separate flag from UNITS_CHANGED on purpose: that one makes
@@ -228,20 +241,31 @@ env_value() {
 # daemon-reload; running slots pick it up when they restart after their job.
 install_slot_files() {
   SLOT_UNIT_CHANGED=0
+  DISPATCHER_UNIT_CHANGED=0
+  DISPATCHER_CODE_CHANGED=0
   install -d -o root -g root -m 0700 "$CONFIG_DIR"
-  local script
+  local script name
   for script in "$REPO_DIR"/slots/lib/*.sh; do
-    sync_file "$script" "$SLOT_LIB_DIR/$(basename "$script")" 755 || true
+    name=$(basename "$script")
+    if sync_file "$script" "$SLOT_LIB_DIR/$name" 755; then
+      # The dispatcher runs for days and loads these once: a running one needs a restart.
+      case $name in dispatcher.sh | common.sh | app-token.sh) DISPATCHER_CODE_CHANGED=1 ;; *) ;; esac
+    fi
   done
   if sync_file "$REPO_DIR/slots/systemd/gh-runner@.service" /etc/systemd/system/gh-runner@.service 644; then
     SLOT_UNIT_CHANGED=1
+  fi
+  if sync_file "$REPO_DIR/host/systemd/runners-dispatcher.service" /etc/systemd/system/runners-dispatcher.service 644; then
+    DISPATCHER_UNIT_CHANGED=1
   fi
 }
 
 # Enables and starts slots 1..SLOT_COUNT (default 3) once runners.env is complete, and disables
 # slots above the count. Never restarts a running slot: it would kill its job.
 configure_slots() {
-  ((SLOT_UNIT_CHANGED == 0)) || systemctl daemon-reload
+  ((SLOT_UNIT_CHANGED == 0 && DISPATCHER_UNIT_CHANGED == 0)) || systemctl daemon-reload
+  SLOTS_READY=0
+  DYNAMIC_SLOTS=0
   if [[ ! -f $RUNNERS_ENV ]]; then
     log "no $RUNNERS_ENV yet: slots stay disabled (see docs/slots.md)"
     return
@@ -252,6 +276,18 @@ configure_slots() {
   [[ $count =~ ^[0-9]+$ ]] || die "SLOT_COUNT in $RUNNERS_ENV must be a number, got: $count"
   for name in "${SLOT_REQUIRED_SETTINGS[@]}"; do
     [[ -n $(env_value "$name") ]] || missing+=("$name")
+  done
+  # Phase 6: every slot is static (needs its repository) or dynamic (needs RUNNER_REPOS).
+  for ((n = 1; n <= count; n++)); do
+    value=$(slot_value "$n" ASSIGNMENT)
+    case ${value:-static} in
+      static) [[ -n $(slot_value "$n" GITHUB_REPO) ]] || missing+=("GITHUB_REPO (slot $n is static: set it, or ASSIGNMENT=dynamic)") ;;
+      dynamic)
+        DYNAMIC_SLOTS=$((DYNAMIC_SLOTS + 1))
+        [[ -n $(env_value RUNNER_REPOS) ]] || missing+=("RUNNER_REPOS (slot $n is dynamic)")
+        ;;
+      *) missing+=("ASSIGNMENT of slot $n must be static or dynamic, got: $value") ;;
+    esac
   done
   value=$(env_value RUNNER_IMAGE)
   if [[ -n $value && ! $value =~ @sha256:[0-9a-f]{64}$ ]]; then
@@ -268,6 +304,7 @@ configure_slots() {
     log "slots not started; fix $RUNNERS_ENV first: ${missing[*]}"
     return
   fi
+  SLOTS_READY=1
 
   for ((n = 1; n <= count; n++)); do
     unit="gh-runner@$n.service"
@@ -292,6 +329,41 @@ configure_slots() {
       systemctl disable --now "$unit" >/dev/null 2>&1 || true
     fi
   done < <(systemctl list-unit-files 'gh-runner@*.service' --state=enabled --no-legend 2>/dev/null || true)
+}
+
+# Phase 6 dispatcher: enabled and started only when the slots are ready, RUNNER_REPOS lists valid
+# names and at least one slot is dynamic; disabled again when no slot is dynamic any more (it would
+# only poll for nobody). A restart (changed unit or code) is harmless: the snapshot disappears and
+# dynamic slots wait for the next poll; running jobs are not affected.
+configure_dispatcher() {
+  local repos unit=runners-dispatcher.service
+  repos=$(env_value RUNNER_REPOS)
+  if ((SLOTS_READY == 0)); then
+    log 'dispatcher: slots are not ready (see above); it stays as it is'
+    return
+  fi
+  if ((DYNAMIC_SLOTS == 0)); then
+    if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+      log 'no slot is dynamic any more: disabling runners-dispatcher.service'
+      systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    fi
+    return
+  fi
+  if [[ ! $repos =~ ^[[:space:]]*[A-Za-z0-9._-]+([[:space:]]*,[[:space:]]*[A-Za-z0-9._-]+)*[[:space:]]*$ ]]; then
+    log 'RUNNER_REPOS must be a comma separated list of repository names; the dispatcher stays as it is'
+    return
+  fi
+  systemctl enable "$unit" >/dev/null 2>&1
+  if ! systemctl is-active --quiet "$unit"; then
+    log "starting $unit"
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    systemctl start "$unit"
+    return
+  fi
+  if ((DISPATCHER_UNIT_CHANGED || DISPATCHER_CODE_CHANGED)); then
+    log "restarting $unit (changed unit or code)"
+    systemctl restart "$unit"
+  fi
 }
 
 # Mirror and prune files. Own flag again (not UNITS_CHANGED): these units need a daemon-reload,
@@ -494,12 +566,13 @@ main() {
   configure_proxy_ca
   configure_proxy
   configure_slots
+  configure_dispatcher
 
-  log 'install complete (Phases 1, 3 and 4, Phase 7 CA tooling and proxy service)'
+  log 'install complete (Phases 1, 3 and 4, Phase 7 CA tooling and proxy service, Phase 6 dispatcher when a slot is dynamic)'
   printf '    dockerd network namespace: %s\n' \
     "$(ip netns identify "$(systemctl show docker.service -p MainPID --value)" 2>/dev/null || echo 'unknown')"
   printf '    docker %s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 'unreachable')"
-  printf '    next: sudo scripts/check-phase1.sh, then see docs/slots.md and docs/mirror.md, and run sudo scripts/check-phase3.sh and scripts/check-phase4.sh\n'
+  printf '    next: sudo scripts/check-phase1.sh, then see docs/slots.md and docs/mirror.md, and run sudo scripts/check-phase3.sh and scripts/check-phase4.sh, and scripts/check-phase6.sh when a slot is dynamic\n'
 }
 
 # Sourcing this file (scripts/test-slots.sh does) defines the functions without deploying anything.
