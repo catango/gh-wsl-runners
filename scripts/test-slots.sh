@@ -893,8 +893,9 @@ cat >"$STUBS/systemctl" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG/systemctl.calls"
 case ${1:-} in
-  is-active) cat "$STUB_LOG/state.${2:-}" 2>/dev/null || echo inactive; [[ -f $STUB_LOG/state.${2:-} ]] ;;
+  is-active) u=${*: -1}; cat "$STUB_LOG/state.$u" 2>/dev/null || echo inactive; [[ -f $STUB_LOG/state.$u ]] ;;
   list-unit-files) cat "$STUB_LOG/enabled.list" 2>/dev/null || true ;;
+  is-enabled) [[ -f $STUB_LOG/enabledstate.${3:-} || -f $STUB_LOG/enabledstate.${2:-} ]] ;;
   *) exit 0 ;;
 esac
 EOS
@@ -909,7 +910,7 @@ conf() {
     printf '%s\n' "$line" >>"$T/runners.env"
   done
 }
-cfg() { ( . "$ROOT/install.sh"; RUNNERS_ENV=$T/runners.env SLOT_UNIT_CHANGED=0; configure_slots ); }
+cfg() { ( . "$ROOT/install.sh"; RUNNERS_ENV=$T/runners.env CONFIG_DIR=$T SLOT_UNIT_CHANGED=0 DISPATCHER_UNIT_CHANGED=0; configure_slots ); }
 started() { grep -qx "start gh-runner@$1.service" "$LOG/systemctl.calls" 2>/dev/null; }
 untouched() { [[ ! -e $LOG/systemctl.calls ]] || ! grep -qE '^(enable|start|disable)' "$LOG/systemctl.calls"; }
 
@@ -949,6 +950,68 @@ check 'slots above a lowered SLOT_COUNT are disabled' has "$LOG/systemctl.calls"
 check 'and slots within the count are not' lacks "$LOG/systemctl.calls" 'disable --now gh-runner@1.service'
 reset; conf; printf 'GITHUB_REPO="quoted"\n' >>"$T/runners.env"
 check 'env_value takes the last value and strips quotes' test "$( . "$ROOT/install.sh"; RUNNERS_ENV=$T/runners.env; env_value GITHUB_REPO)" = quoted
+
+echo 'install.sh (dynamic slots and the dispatcher)'
+dsp() { ( . "$ROOT/install.sh"; RUNNERS_ENV=$T/runners.env CONFIG_DIR=$T SLOT_UNIT_CHANGED=0 DISPATCHER_UNIT_CHANGED=${UC:-0} DISPATCHER_CODE_CHANGED=${CC:-0}; configure_slots; configure_dispatcher ); }
+slot_env_file() { printf '%s\n' "$2" >"$T/slot-$1.env"; }
+no_repo() { sed -i '/^GITHUB_REPO=/d' "$T/runners.env"; }
+disp_started() { grep -qx 'start runners-dispatcher.service' "$LOG/systemctl.calls" 2>/dev/null; }
+disp_restarted() { grep -qx 'restart runners-dispatcher.service' "$LOG/systemctl.calls" 2>/dev/null; }
+disp_touched() { grep -q 'runners-dispatcher' "$LOG/systemctl.calls" 2>/dev/null; }
+rm -f "$T"/slot-*.env
+
+reset; conf SLOT_COUNT=1; no_repo
+run cfg
+check 'a static slot without a repository blocks the start' untouched
+check 'and the message names the slot' has <(printf '%s' "$out") 'slot 1 is static'
+reset; conf SLOT_COUNT=1; no_repo; slot_env_file 1 GITHUB_REPO=mine
+run cfg
+check 'a repository in slot-N.env is enough for a static slot' started 1
+reset; conf SLOT_COUNT=2; no_repo; slot_env_file 1 'ASSIGNMENT=dynamic'; slot_env_file 2 GITHUB_REPO=mine
+run cfg
+check 'a dynamic slot without RUNNER_REPOS blocks the start' untouched
+check 'and the message names RUNNER_REPOS' has <(printf '%s' "$out") 'RUNNER_REPOS (slot 1 is dynamic)'
+reset; conf SLOT_COUNT=2 RUNNER_REPOS=ra,rb; no_repo; slot_env_file 1 'ASSIGNMENT=dynamic'; slot_env_file 2 'ASSIGNMENT=dynamic'
+run cfg
+check 'all slots dynamic: no GITHUB_REPO needed, both slots start' bash -c "grep -qx 'start gh-runner@1.service' '$LOG/systemctl.calls' && grep -qx 'start gh-runner@2.service' '$LOG/systemctl.calls'"
+reset; conf SLOT_COUNT=1; slot_env_file 1 'ASSIGNMENT=sometimes'
+run cfg
+check 'an unknown ASSIGNMENT blocks the start' untouched
+rm -f "$T"/slot-*.env
+reset; conf SLOT_COUNT=1 ASSIGNMENT=dynamic RUNNER_REPOS=ra
+run cfg
+check 'ASSIGNMENT in runners.env applies to every slot' started 1
+
+reset; conf SLOT_COUNT=2 RUNNER_REPOS=ra,rb; slot_env_file 1 'ASSIGNMENT=dynamic'; rm -f "$T/slot-2.env"
+run dsp
+check 'a dynamic slot and RUNNER_REPOS: the dispatcher is enabled and started' bash -c "grep -qx 'enable runners-dispatcher.service' '$LOG/systemctl.calls' && grep -qx 'start runners-dispatcher.service' '$LOG/systemctl.calls'"
+reset; conf SLOT_COUNT=2 RUNNER_REPOS=ra; slot_env_file 1 'ASSIGNMENT=dynamic'; echo active >"$LOG/state.runners-dispatcher.service"
+run dsp
+check 'a running dispatcher is left alone when nothing changed' bash -c "! grep -qE '^(start|restart) runners-dispatcher' '$LOG/systemctl.calls'"
+reset; conf SLOT_COUNT=2 RUNNER_REPOS=ra; slot_env_file 1 'ASSIGNMENT=dynamic'; echo active >"$LOG/state.runners-dispatcher.service"; UC=1 run dsp
+check 'a changed unit restarts it' disp_restarted
+reset; conf SLOT_COUNT=2 RUNNER_REPOS=ra; slot_env_file 1 'ASSIGNMENT=dynamic'; echo active >"$LOG/state.runners-dispatcher.service"; CC=1 run dsp
+check 'changed dispatcher code restarts it' disp_restarted
+reset; conf SLOT_COUNT=2 RUNNER_REPOS=ra; slot_env_file 1 'ASSIGNMENT=dynamic'; UC=1 run dsp
+check 'a stopped one is started, not restarted' bash -c "grep -qx 'start runners-dispatcher.service' '$LOG/systemctl.calls' && ! grep -qx 'restart runners-dispatcher.service' '$LOG/systemctl.calls'"
+check 'and a daemon-reload came first' bash -c "grep -n 'daemon-reload' '$LOG/systemctl.calls' | head -1 | grep -q ."
+reset; conf SLOT_COUNT=2 RUNNER_REPOS=ra; rm -f "$T"/slot-*.env
+run dsp
+check 'no dynamic slot: the dispatcher is not started' bash -c "! grep -qx 'start runners-dispatcher.service' '$LOG/systemctl.calls'"
+reset; conf SLOT_COUNT=2 RUNNER_REPOS=ra; rm -f "$T"/slot-*.env; touch "$LOG/enabledstate.runners-dispatcher.service"
+run dsp
+check 'and one that is enabled is disabled, with a note' bash -c "grep -qx 'disable --now runners-dispatcher.service' '$LOG/systemctl.calls'"
+reset; conf SLOT_COUNT=1 RUNNER_REPOS='a/b'; slot_env_file 1 'ASSIGNMENT=dynamic'
+run dsp
+check 'a malformed RUNNER_REPOS leaves the dispatcher alone' bash -c "! grep -q 'runners-dispatcher' '$LOG/systemctl.calls'"
+check 'and says so' has <(printf '%s' "$out") 'comma separated list'
+reset; conf SLOT_COUNT=1 'RUNNER_REPOS=ra, rb ,rc'; slot_env_file 1 'ASSIGNMENT=dynamic'
+run dsp
+check 'spaces around the names are fine' disp_started
+reset; conf SLOT_COUNT=1 RUNNER_REPOS=ra; slot_env_file 1 'ASSIGNMENT=dynamic'; sed -i '/^RUNNER_IMAGE=/d' "$T/runners.env"
+run dsp
+check 'with the slots not ready the dispatcher is not touched' bash -c "! grep -q 'runners-dispatcher' '$LOG/systemctl.calls'"
+rm -f "$T"/slot-*.env
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

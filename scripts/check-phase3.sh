@@ -107,7 +107,7 @@ check_config() {
   local mode name image key
   mode=$(stat -c '%a %U' "$RUNNERS_ENV")
   if [[ $mode == '600 root' ]]; then pass "$RUNNERS_ENV is 0600 root"; else fail "$RUNNERS_ENV is $mode, want 600 root"; fi
-  for name in GITHUB_OWNER GITHUB_REPO GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_KEY_FILE \
+  for name in GITHUB_OWNER GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_KEY_FILE \
     RUNNER_LABELS RUNNER_NAME_PREFIX RUNNER_IMAGE SLOT_CPUS SLOT_MEMORY; do
     if [[ -n $(setting 1 "$name") ]]; then pass "$name is set"; else fail "$name is not set"; fi
   done
@@ -131,7 +131,12 @@ check_config() {
   local n repo
   for ((n = 1; n <= SLOT_COUNT; n++)); do
     repo=$(setting "$n" GITHUB_REPO)
+    if [[ $(setting "$n" ASSIGNMENT) == dynamic ]]; then
+      printf '       slot %s -> dynamic (scripts/check-phase6.sh checks it)\n' "$n"
+      continue
+    fi
     printf '       slot %s -> repository %s\n' "$n" "${repo:+<owner>/}${repo:-<unset>}"
+    if [[ -z $repo ]]; then fail "slot $n is static but has no GITHUB_REPO"; fi
   done
 }
 
@@ -183,6 +188,11 @@ check_containers() {
   want_mem=$(to_bytes "$(setting 1 SLOT_MEMORY)")
   for ((n = 1; n <= SLOT_COUNT; n++)); do
     name=gh-runner-$n
+    if [[ $(setting "$n" ASSIGNMENT) == dynamic ]] && ! docker inspect "$name" >/dev/null 2>&1 \
+      && [[ $(systemctl is-active "gh-runner@$n.service" || true) == active ]]; then
+      pass "$name: dynamic slot, no demand, so no container (this is the idle state)"
+      continue
+    fi
     if ! wait_for_container "$name" "gh-runner@$n.service"; then
       fail "container $name is not running (its slot is not active, or no container appeared within about 48 s)"
       continue

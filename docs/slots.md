@@ -132,3 +132,53 @@ for slot 3 to come back.
 - **Logs:** `sudo journalctl -u gh-runner@N -o cat`. They never contain tokens or JIT configs.
 - **Rate limits and outages** make a slot wait `FAILURE_BACKOFF_SEC` (or GitHub's `Retry-After`,
   at most 5 minutes) and try again.
+
+## 6. Demand-based slots (Phase 6, optional)
+
+A slot with `ASSIGNMENT=dynamic` has no fixed repository. It registers no runner and holds no
+container until one of the repositories in `RUNNER_REPOS` has a queued job its labels can take; it
+then serves the repository whose oldest job has waited longest, takes one job like any slot, and
+goes back to waiting. Static slots are unchanged, so the two kinds can be mixed: keep a warm static
+slot for a repository whose jobs must start at once (a dynamic slot needs one poll interval, 15 s,
+plus about 25 s to register and start; a chain of short jobs pays that at every link). Design and
+trade-offs: `docs/design/dynamic-assignment.md`.
+
+**Prerequisites:** the App has the permission **Actions: read** and the installation owner accepted
+it (`docs/github-app-setup.md`, "Adding Actions read"); the repositories are private and the App is
+installed on them.
+
+**Enable:**
+
+1. In `/etc/gh-runners/runners.env` set `RUNNER_REPOS` (names under `GITHUB_OWNER`, comma separated;
+   the App being installed on a repository never enables it by itself). The other settings
+   (`ASSIGN_POLL_SEC`, `ASSIGN_MAX_AGE_SEC`, `CLAIM_TTL_SEC`, `RUNNER_IDLE_TIMEOUT_SEC`) have defaults;
+   see `config/runners.env.example`.
+2. In `/etc/gh-runners/slot-N.env` (root, 0600) of each slot you want dynamic: `ASSIGNMENT=dynamic`.
+   `GITHUB_REPO` is not needed and is ignored there.
+3. `git pull && sudo ./install.sh` installs and starts `runners-dispatcher.service` (it only runs
+   while `RUNNER_REPOS` is set and a slot is dynamic).
+4. A slot reads its settings when it starts. Restart each slot you changed **while it is idle**
+   (`sudo systemctl restart gh-runner@N`): a restart ends a running job.
+5. `sudo scripts/check-phase6.sh` (read-only). It also tries the narrow token the idle watchdog uses
+   (administration and metadata read) against GitHub: this is the first time that permission subset
+   is exercised, so a failure there is worth a look before the scenarios.
+
+**Acceptance:** `sudo scripts/accept-phase6.sh` runs `idle`, `claim`, `timeout` and `stale` in that
+order (name scenarios to run fewer). For the run, make every slot that could serve the smoke
+repository dynamic; a static slot on it would take the jobs first, and the script refuses to start
+then. It needs your own `gh` login, like `accept-phase3.sh`, starts and cancels smoke workflow runs
+and stops and starts the dispatcher during `stale` (restored also on Ctrl-C). It reports the offline
+window of a fresh runner as a note. Paste `report.txt`.
+
+**Operate:**
+
+- `sudo journalctl -u runners-dispatcher -o cat`: one line per change of demand, what is not served
+  (not installed for the App, not private) and rate-limit warnings.
+- `cat /run/gh-runners/demand.json` (root): the snapshot, names and counts only. A dynamic slot
+  distrusts it after `ASSIGN_MAX_AGE_SEC` and then waits with a warning: a stopped dispatcher stops
+  dynamic slots from taking work, never running jobs or static slots.
+- A dynamic slot stopped with exit code 78 (the private guard refused the repository it claimed, a
+  config error) needs a human exactly like a static one.
+- Going back to static: remove `ASSIGNMENT=dynamic` from the slot's file (and set `GITHUB_REPO` if
+  runners.env has no default), restart the idle slot, run `sudo ./install.sh`; the dispatcher is
+  disabled once no slot is dynamic.

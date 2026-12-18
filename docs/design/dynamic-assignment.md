@@ -1,6 +1,6 @@
 # Phase 6 – Demand-based runner assignment
 
-**Status:** proposed design, not yet approved or implemented. `CLAUDE.md` (Phase 6) summarises it
+**Status:** proposed design, written in four steps (see "Implementation plan") but not yet run on a host, and not yet approved as a decision. `CLAUDE.md` (Phase 6) summarises it
 once approved and tracks progress. Nothing in this document changes the behaviour of a host until a
 slot is switched to `dynamic` mode in its `slot-N.env`.
 
@@ -154,9 +154,12 @@ is rare. Accepted and documented rather than engineered away.
 | `CLAIM_TTL_SEC` | 90 | Lifetime of a claim of a slot that never registered |
 | `RUNNER_IDLE_TIMEOUT_SEC` | 120 | A registered runner that is not busy by then is stopped |
 
-`install.sh` installs and enables `runners-dispatcher.service` only when `RUNNER_REPOS` is set, and
-starts it without ever restarting a running one. `SLOT_COUNT` stays the only thing that decides how
-many slots exist.
+`install.sh` installs `runners-dispatcher.service` always, and enables and starts it only when `RUNNER_REPOS`
+lists valid names and at least one slot is dynamic (it disables it again when none is). It restarts a
+running dispatcher only when its unit or code changed: that is harmless (the snapshot disappears and
+dynamic slots wait for the next poll; jobs and static slots are not affected). A static slot needs a
+`GITHUB_REPO` (its own or the default), a dynamic one needs `RUNNER_REPOS`; `install.sh` checks both per
+slot. `SLOT_COUNT` stays the only thing that decides how many slots exist.
 
 ## GitHub App permissions
 
@@ -323,6 +326,9 @@ host, a check or acceptance script.
 4. **Install, checks, docs:** `install.sh` and config, `scripts/check-phase6.sh` (read-only: config
    shape, permission, unit state, snapshot age and content), `scripts/accept-phase6.sh`,
    `docs/slots.md` section, `CLAUDE.md` status.
+   Status: written (`install.sh` with tests in `scripts/test-slots.sh`, `scripts/check-phase6.sh`, `scripts/accept-phase6.sh`,
+   `docs/slots.md` section 6); the checks and the acceptance run on the host and are the human's. `check-phase3.sh` now
+   treats a dynamic slot with no container as idle, not failed.
 
 ## Acceptance (human, on the real host)
 
