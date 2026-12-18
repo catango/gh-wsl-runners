@@ -266,12 +266,29 @@ echo 'probe-queue.sh'
 PROBE=$ROOT/scripts/probe-queue.sh
 RUNS_Q='/repos/o/r/actions/runs?status=queued&per_page=100'
 RUNS_P='/repos/o/r/actions/runs?status=in_progress&per_page=100'
+# The probe asks for the queued list 7 times: once for the runs, then three pairs of (plain,
+# conditional). q_pairs C_STATUS C_ETAG P1 C1 P2 C2 P3 C3 sets the answers of the pairs: the plain
+# request answers 200 with ETag "e1" and remaining Pn; the conditional one answers C_STATUS (with ETag
+# C_ETAG when it is a 200, and remaining Cn).
+q_pairs() {
+  local cs=$1 ce=$2 n=2 pair p c body='{"total_count":1,"workflow_runs":[{"id":101}]}'
+  shift 2
+  for pair in "$1 $2" "$3 $4" "$5 $6"; do
+    read -r p c <<<"$pair"
+    resp_n GET "$RUNS_Q" "$n" 200 "$body" $'etag: "e1"\r\nx-ratelimit-remaining: '"$p"
+    n=$((n + 1))
+    if [[ $cs == 304 ]]; then
+      resp_n GET "$RUNS_Q" "$n" 304 '' $'etag: "e1"\r\nx-ratelimit-remaining: '"$c"
+    else
+      resp_n GET "$RUNS_Q" "$n" "$cs" "$body" "etag: $ce"$'\r\nx-ratelimit-remaining: '"$c"
+    fi
+    n=$((n + 1))
+  done
+}
 probe_api() {
   resp GET /repos/o/r 200 '{"private":true}'
-  # list of queued runs: 1st request plain (remaining 100), 2nd conditional (304, 100), 3rd plain (99)
   resp_n GET "$RUNS_Q" 1 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' $'etag: "e1"\r\nx-ratelimit-remaining: 100'
-  resp_n GET "$RUNS_Q" 2 304 '' $'etag: "e1"\r\nx-ratelimit-remaining: 100'
-  resp_n GET "$RUNS_Q" 3 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' $'etag: "e1"\r\nx-ratelimit-remaining: 99'
+  q_pairs 304 '' 99 99 98 98 97 97
   resp GET "$RUNS_P" 200 '{"total_count":1,"workflow_runs":[{"id":102}]}' 'x-ratelimit-remaining: 100'
   resp GET /repos/o/r/actions/runs/101/jobs?per_page=100 200 \
     '{"jobs":[{"status":"queued","runner_id":null,"name":"SECRETJOBNAME","labels":["self-hosted","wsl-ubuntu-26.04"]}]}'
@@ -305,22 +322,46 @@ check 'job names are not printed' lacks <(printf '%s' "$out") SECRETJOBNAME
 check 'no token reaches the output or the report' bash -c "! grep -rqF ghp_fakeusertoken '$T/rep' && ! grep -qF ghp_fakeusertoken <<<\"\$1\"" _ "$out"
 check 'the report file is private' bash -c "[[ \$(stat -c %a '$T/rep'/probe-queue-*.txt) == 600 ]]"
 
-reset; probe_env; probe_api
-resp_n GET "$RUNS_Q" 2 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' 'etag: "e1"'
+check 'each attempt is listed with what it saw' has <(printf '%s' "$out") 'attempt 2: plain remaining 98; with If-None-Match HTTP 304, remaining 98: 304, remaining unchanged'
+
+reset; probe_env; probe_api; q_pairs 200 '"e1"' 99 98 97 96 95 94
 run "$PROBE" o/r
-check 'a 200 instead of the 304 is reported as not working as assumed' has <(printf '%s' "$out") 'HTTP 200 instead of 304'
+check 'a 200 with an unchanged ETag means the conditional header is ignored' has <(printf '%s' "$out") 'HTTP 200 although the ETag had not changed'
+
+reset; probe_env; probe_api; q_pairs 200 '"e2"' 99 98 97 96 95 94
+run "$PROBE" o/r
+check 'a 200 with a new ETag every time is NOT DECIDED, not a failure' has <(printf '%s' "$out") 'ETag changed every time: the run list kept changing under the probe, so this is NOT DECIDED'
+check 'and the attempts say the list changed in between' has <(printf '%s' "$out") '200, the ETag changed (the list changed in between)'
+
+reset; probe_env; probe_api; q_pairs 304 '' 99 98 97 96 95 94
+run "$PROBE" o/r
+check 'a 304 that costs a request is reported as such' has <(printf '%s' "$out") 'a 304 DID use up the rate limit'
+
+reset; probe_env; probe_api; q_pairs 304 '' 99 99 99 99 99 99
+run "$PROBE" o/r
+check 'a free-looking 304 without a decreasing control is not called confirmed' lacks <(printf '%s' "$out") 'a plain request did: CONFIRMED'
+check 'but is called probably free' has <(printf '%s' "$out") 'probably free, run it again'
 
 reset; probe_env; probe_api
-resp_n GET "$RUNS_Q" 2 304 '' 'x-ratelimit-remaining: 99'
-resp_n GET "$RUNS_Q" 3 200 '{"total_count":1,"workflow_runs":[{"id":101}]}' 'x-ratelimit-remaining: 98'
 run "$PROBE" o/r
-check 'a 304 that costs a request is reported as such' has <(printf "%s" "$out") 'a 304 DID use up the rate limit'
+check 'without --wait the in-progress list is asked for once' test "$(grep -c 'status=in_progress' "$LOG/curl.keys")" = 1
 
 reset; probe_env; probe_api
-resp GET "$RUNS_P" 200 '{"total_count":1,"workflow_runs":[{"id":102}]}' 'x-ratelimit-remaining: 90'
-run "$PROBE" o/r
-check 'the 304 is compared with the limit left by the request before it, not by an earlier one' has <(printf "%s" "$out") 'remaining before 90'
-check 'so a 304 at 100 after 90 is not called free' lacks <(printf "%s" "$out") 'a plain request did: CONFIRMED'
+resp_n GET "$RUNS_P" 1 200 '{"total_count":0,"workflow_runs":[]}'
+resp_n GET "$RUNS_P" 2 200 '{"total_count":1,"workflow_runs":[{"id":102}]}'
+PROBE_POLL_SEC=0 run "$PROBE" --wait=3 o/r
+check '--wait goes on once an in_progress run exists' has <(printf '%s' "$out") 'found one'
+check 'and stopped asking then: two waiting requests plus the normal one' test "$(grep -c 'status=in_progress' "$LOG/curl.keys")" = 3
+
+reset; probe_env; probe_api
+resp GET "$RUNS_P" 200 '{"total_count":0,"workflow_runs":[]}'
+PROBE_POLL_SEC=0 run "$PROBE" --wait=3 o/r
+check '--wait gives up after the time and the probe goes on (0)' rc_is 0
+check 'and says what to look at' has <(printf '%s' "$out") 'none appeared: does the hosted job of the probe workflow start?'
+check 'after three attempts plus the normal request' test "$(grep -c 'status=in_progress' "$LOG/curl.keys")" = 4
+reset; probe_env; probe_api
+run "$PROBE" --wait=abc o/r
+check 'a --wait value that is not a number is a usage error (2)' rc_is 2
 
 reset; probe_env; probe_api
 resp GET "$RUNS_Q" 200 '{"total_count":0,"workflow_runs":[]}'

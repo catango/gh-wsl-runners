@@ -10,17 +10,19 @@
 # It never registers a runner, changes a setting or prints a token. Job names are not printed;
 # the report holds the repository name, numeric run ids, statuses, label sets and counts.
 #
-# Usage:  scripts/probe-queue.sh [--app] OWNER/REPO
+# Usage:  scripts/probe-queue.sh [--app] [--wait[=SECONDS]] OWNER/REPO
 #   default  uses your own gh login (run it in the dev distro); needs a repository you can read
 #   --app    uses the GitHub App like the dispatcher will: run as root inside gh-runners
 #            (sudo scripts/probe-queue.sh --app OWNER/REPO); reads /etc/gh-runners/runners.env
 #            and asks for a token limited to Actions, Administration and Metadata read
+#   --wait   first wait (default 300 s) until the repository has a run with status in_progress,
+#            which the probe-queue workflow only has once its hosted job is running
 # Environment: RUNNER_LABELS (default: self-hosted,linux,x64,wsl-ubuntu-26.04), RUNNER_NAME_PREFIX
 #   (default: wsl), RUNNERS_ENV (default: /etc/gh-runners/runners.env), PROBE_MAX_RUNS (default 20),
-#   PROBE_REPORT_DIR (default: /tmp)
+#   PROBE_REPORT_DIR (default: /tmp), PROBE_POLL_SEC (--wait poll interval, default 10)
 #
 # To produce something to observe, dispatch the `probe-queue` workflow of examples/runner-smoke in
-# your private repository first (it leaves jobs queued on purpose), run this script while they wait,
+# your private repository first (it leaves jobs queued on purpose), run this script with --wait,
 # then cancel the run.
 # Exit codes: 0 report written, 1 transient API trouble, 2 usage, 78 configuration (no access, no
 # Actions permission, bad credentials).
@@ -38,10 +40,16 @@ usage() {
 }
 
 app_mode=0
+wait_sec=0
 repo=''
 for arg in "$@"; do
   case $arg in
     --app) app_mode=1 ;;
+    --wait) wait_sec=300 ;;
+    --wait=*)
+      wait_sec=${arg#--wait=}
+      [[ $wait_sec =~ ^[0-9]+$ ]] || usage
+      ;;
     -h | --help) usage ;;
     -*) usage ;;
     *) [[ -z $repo ]] || usage; repo=$arg ;;
@@ -120,32 +128,89 @@ get "/repos/$repo"
 private=$(jq -r '.private' <<<"$HTTP_BODY")
 say "repository private: $private"
 
+# --- waiting for an in_progress run (--wait) -----------------------------------------------------
+if ((wait_sec > 0)); then
+  poll=${PROBE_POLL_SEC:-10}
+  [[ $poll =~ ^[0-9]+$ ]] || die_config 'PROBE_POLL_SEC must be a number'
+  attempts=$((wait_sec / (poll > 0 ? poll : 1)))
+  ((attempts > 0)) || attempts=1
+  say "waiting up to ${wait_sec}s for a run with status in_progress ..."
+  waited=none
+  for ((i = 1; i <= attempts; i++)); do
+    get "/repos/$repo/actions/runs?status=in_progress&per_page=100"
+    if (($(jq -r '.total_count' <<<"$HTTP_BODY") > 0)); then
+      waited=found
+      break
+    fi
+    ((i == attempts)) || sleep "$poll"
+  done
+  if [[ $waited == found ]]; then
+    say '  found one'
+  else
+    say '  none appeared: does the hosted job of the probe workflow start? (see the Actions tab); going on without'
+  fi
+fi
+
 # --- runs --------------------------------------------------------------------------------------
 runs_file=$WORKDIR/runs.jsonl
 : >"$runs_file"
-etag='' rem_pre='' rem_b='' rem_c='' status_b=''
 for st in queued in_progress; do
   get "/repos/$repo/actions/runs?status=$st&per_page=100"
   total=$(jq -r '.total_count' <<<"$HTTP_BODY")
   listed=$(jq -r '.workflow_runs | length' <<<"$HTTP_BODY")
   say "runs with status=$st: $total$( ((total > listed)) && echo " (only the newest $listed are looked at)")"
   jq -c --arg st "$st" '.workflow_runs[] | {id, st: $st}' <<<"$HTTP_BODY" >>"$runs_file"
-  if [[ $st == queued ]]; then
-    etag=$HTTP_ETAG
-  fi
 done
 
-# Conditional request on the first list: same ETag, expect 304; then the same request without it.
-# rem_pre is what the previous request left over: a free 304 leaves it unchanged, and the plain
-# repeat afterwards (the control) takes one off.
-if [[ -n $etag ]]; then
-  rem_pre=$HTTP_RATE_REMAINING
-  API_IF_NONE_MATCH=$etag api GET "/repos/$repo/actions/runs?status=queued&per_page=100"
-  status_b=$HTTP_STATUS
-  rem_b=$HTTP_RATE_REMAINING
-  api GET "/repos/$repo/actions/runs?status=queued&per_page=100"
-  rem_c=$HTTP_RATE_REMAINING
-fi
+# Conditional requests, three attempts: a plain list, then at once the same list with the ETag it
+# returned. A free 304 leaves the remaining rate limit as the plain request left it; the next plain
+# request taking one off the previous request's number is the control. A 200 whose ETag differs from
+# the one sent means the list changed in between (not a failure of conditional requests); a 200 with
+# the same ETag means the conditional header was ignored.
+list="/repos/$repo/actions/runs?status=queued&per_page=100"
+cond_lines=()
+n304=0 n304_free=0 n304_cost=0 n200_changed=0 n200_same=0 control_ok=0 etag_missing=0 prev_c=''
+for attempt in 1 2 3; do
+  API_IF_NONE_MATCH=''
+  get "$list"
+  p_etag=$HTTP_ETAG p_rem=$HTTP_RATE_REMAINING
+  if [[ -z $p_etag ]]; then
+    etag_missing=1
+    break
+  fi
+  if [[ $prev_c =~ ^[0-9]+$ && $p_rem == "$((prev_c - 1))" ]]; then
+    control_ok=1
+  fi
+  API_IF_NONE_MATCH=$p_etag api GET "$list"
+  API_IF_NONE_MATCH=''
+  c_status=$HTTP_STATUS c_rem=$HTTP_RATE_REMAINING c_etag=$HTTP_ETAG
+  prev_c=$c_rem
+  case $c_status in
+    304)
+      n304=$((n304 + 1))
+      if [[ $c_rem == "$p_rem" ]]; then
+        n304_free=$((n304_free + 1))
+        note='304, remaining unchanged'
+      elif [[ $p_rem =~ ^[0-9]+$ && $c_rem == "$((p_rem - 1))" ]]; then
+        n304_cost=$((n304_cost + 1))
+        note='304, remaining went down by one'
+      else
+        note='304, remaining changed in some other way'
+      fi
+      ;;
+    200)
+      if [[ $c_etag == "$p_etag" ]]; then
+        n200_same=$((n200_same + 1))
+        note='200 although the ETag is unchanged (conditional header ignored)'
+      else
+        n200_changed=$((n200_changed + 1))
+        note='200, the ETag changed (the list changed in between)'
+      fi
+      ;;
+    *) note="HTTP $c_status" ;;
+  esac
+  cond_lines+=("attempt $attempt: plain remaining ${p_rem:-?}; with If-None-Match HTTP $c_status, remaining ${c_rem:-?}: $note")
+done
 
 # --- jobs --------------------------------------------------------------------------------------
 jobs_file=$WORKDIR/jobs.jsonl
@@ -206,7 +271,7 @@ else
   if ((queued_in_progress > 0)); then
     say "  queued jobs inside in_progress runs: $queued_in_progress  -> CONFIRMED: scanning status=queued runs alone misses them"
   else
-    say '  queued jobs inside in_progress runs: 0  -> not observed (wait until the hosted job of the probe workflow is running, so the run is in_progress, then run this again)'
+    say '  queued jobs inside in_progress runs: 0  -> not observed (run this again with --wait while the hosted job of the probe workflow is running, so that the run is in_progress)'
   fi
   if ((queued_assigned == 0)); then
     say '  runner_id of queued jobs: always null'
@@ -214,18 +279,23 @@ else
     say "  runner_id of queued jobs: set on $queued_assigned of them  -> the dispatcher must not count those"
   fi
 fi
-if [[ -z $etag ]]; then
+if ((etag_missing)); then
   say '  conditional request: no ETag on the run list, not tested'
 else
-  say "  conditional request: remaining before ${rem_pre:-?}, with If-None-Match HTTP $status_b (remaining ${rem_b:-?}), plain repeat (remaining ${rem_c:-?})"
-  if [[ $status_b == 304 && $rem_pre =~ ^[0-9]+$ && $rem_b == "$rem_pre" && $rem_c == "$((rem_pre - 1))" ]]; then
+  say '  conditional requests:'
+  printf '    %s\n' "${cond_lines[@]}" | tee -a "$report"
+  if ((n304_free > 0 && control_ok)); then
     say '    -> a 304 did not use up the rate limit, a plain request did: CONFIRMED'
-  elif [[ $status_b == 304 && $rem_pre =~ ^[0-9]+$ && $rem_b == "$((rem_pre - 1))" ]]; then
+  elif ((n304_free > 0)); then
+    say '    -> a 304 left the number unchanged, but no plain request showed the decrease as a control: probably free, run it again'
+  elif ((n304_cost > 0)); then
     say '    -> a 304 DID use up the rate limit like a plain request (unless other requests used this credential at that moment): the poll budget must count it'
-  elif [[ $status_b == 304 ]]; then
+  elif ((n304 > 0)); then
     say '    -> 304 received; the rate-limit numbers do not show a clean result (other requests with this credential in the meantime?): run it again'
+  elif ((n200_same > 0)); then
+    say '    -> HTTP 200 although the ETag had not changed: conditional requests do not work as assumed for this endpoint'
   else
-    say "    -> HTTP $status_b instead of 304: conditional requests do not work as assumed"
+    say '    -> no 304 in any attempt, and the ETag changed every time: the run list kept changing under the probe, so this is NOT DECIDED; run it again when nothing is moving'
   fi
 fi
 if ((app_mode)); then
