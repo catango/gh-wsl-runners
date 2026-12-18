@@ -71,8 +71,9 @@ Tokens, both held in shell variables and refreshed before they expire (about eve
 Every poll cycle (`ASSIGN_POLL_SEC`, default 15), for each eligible repository:
 
 1. `GET /repos/{r}/actions/runs?status=queued` **and** `?status=in_progress`. Both are needed: a run
-   whose first jobs already run keeps `in_progress` while its later jobs (a matrix, a `needs` chain)
-   are queued, so `status=queued` alone misses them.
+   whose first jobs already run keeps `in_progress` while its other jobs (for example matrix entries
+   that wait for a runner) are queued, so `status=queued` alone should miss them (still to be observed,
+   see "Results so far").
 2. For each run that changed, `GET /repos/{r}/actions/runs/{id}/jobs` and keep the jobs that are
    `status=queued`, have no runner assigned, and whose `labels` are a non-empty subset of
    `RUNNER_LABELS` (GitHub compares labels case-insensitively). Jobs for GitHub-hosted labels,
@@ -218,6 +219,31 @@ How to run it:
 
 If the observed values differ from the design, this document is amended before step 2 starts, as was
 done for the proxy.
+
+### Results so far
+
+First probe run with the gh login (the dev distro), against a run whose hosted job had not started yet,
+so the run itself was still `queued`:
+
+- **Jobs blocked on `needs` are not listed at all.** Five self-hosted jobs were dispatched (a plain
+  one, two that `need` another job, two matrix entries); the jobs list held three of them plus the
+  hosted job, four in total; the two missing are the two with `needs`, the only ones that cannot run yet
+  (the probe prints counts and label sets, not names). A chain's next job therefore appears (as `queued`) only once its
+  predecessor has finished. The dispatcher counts what is listed and needs no special handling, but
+  every link of a chain pays the poll interval plus the start-up time again: a workflow made of many
+  short sequential jobs is the worst case for dynamic slots, and the static (warm) slot is the answer
+  for such a repository.
+- A queued job shows `status: queued`, `runner_id: null` and its `labels` as the `runs-on` values (the
+  probe lower-cases them before printing, so the original case is not recorded; GitHub matches labels
+  case-insensitively). Matrix entries are listed
+  individually.
+- Conditional requests: the 304 was received. The rate-limit numbers were 4992 after the first list,
+  4991 for the 304 and 4990 for the plain repeat, but the probe compared the 304 with the number from
+  two requests earlier (it had listed the in-progress runs in between), so this is **consistent with a
+  free 304 but not proven**. The probe now compares with the request right before it.
+- **Not yet observed:** a queued job inside a run that is already `in_progress` (run the probe again
+  once the hosted job of the probe workflow is running), and everything about `--app` (Actions: read,
+  the narrowed token, the offline window of a fresh JIT runner).
 
 ## Implementation plan
 

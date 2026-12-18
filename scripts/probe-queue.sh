@@ -123,7 +123,7 @@ say "repository private: $private"
 # --- runs --------------------------------------------------------------------------------------
 runs_file=$WORKDIR/runs.jsonl
 : >"$runs_file"
-etag='' rem_a='' rem_b='' rem_c='' status_b=''
+etag='' rem_pre='' rem_b='' rem_c='' status_b=''
 for st in queued in_progress; do
   get "/repos/$repo/actions/runs?status=$st&per_page=100"
   total=$(jq -r '.total_count' <<<"$HTTP_BODY")
@@ -132,12 +132,14 @@ for st in queued in_progress; do
   jq -c --arg st "$st" '.workflow_runs[] | {id, st: $st}' <<<"$HTTP_BODY" >>"$runs_file"
   if [[ $st == queued ]]; then
     etag=$HTTP_ETAG
-    rem_a=$HTTP_RATE_REMAINING
   fi
 done
 
 # Conditional request on the first list: same ETag, expect 304; then the same request without it.
+# rem_pre is what the previous request left over: a free 304 leaves it unchanged, and the plain
+# repeat afterwards (the control) takes one off.
 if [[ -n $etag ]]; then
+  rem_pre=$HTTP_RATE_REMAINING
   API_IF_NONE_MATCH=$etag api GET "/repos/$repo/actions/runs?status=queued&per_page=100"
   status_b=$HTTP_STATUS
   rem_b=$HTTP_RATE_REMAINING
@@ -204,7 +206,7 @@ else
   if ((queued_in_progress > 0)); then
     say "  queued jobs inside in_progress runs: $queued_in_progress  -> CONFIRMED: scanning status=queued runs alone misses them"
   else
-    say '  queued jobs inside in_progress runs: 0  -> not observed (the workload did not produce one)'
+    say '  queued jobs inside in_progress runs: 0  -> not observed (wait until the hosted job of the probe workflow is running, so the run is in_progress, then run this again)'
   fi
   if ((queued_assigned == 0)); then
     say '  runner_id of queued jobs: always null'
@@ -215,9 +217,11 @@ fi
 if [[ -z $etag ]]; then
   say '  conditional request: no ETag on the run list, not tested'
 else
-  say "  conditional request: list 200 (remaining ${rem_a:-?}), with If-None-Match HTTP $status_b (remaining ${rem_b:-?}), plain repeat (remaining ${rem_c:-?})"
-  if [[ $status_b == 304 && $rem_a =~ ^[0-9]+$ && $rem_b == "$rem_a" && $rem_c == "$((rem_a - 1))" ]] 2>/dev/null; then
+  say "  conditional request: remaining before ${rem_pre:-?}, with If-None-Match HTTP $status_b (remaining ${rem_b:-?}), plain repeat (remaining ${rem_c:-?})"
+  if [[ $status_b == 304 && $rem_pre =~ ^[0-9]+$ && $rem_b == "$rem_pre" && $rem_c == "$((rem_pre - 1))" ]]; then
     say '    -> a 304 did not use up the rate limit, a plain request did: CONFIRMED'
+  elif [[ $status_b == 304 && $rem_pre =~ ^[0-9]+$ && $rem_b == "$((rem_pre - 1))" ]]; then
+    say '    -> a 304 DID use up the rate limit like a plain request (unless other requests used this credential at that moment): the poll budget must count it'
   elif [[ $status_b == 304 ]]; then
     say '    -> 304 received; the rate-limit numbers do not show a clean result (other requests with this credential in the meantime?): run it again'
   else
