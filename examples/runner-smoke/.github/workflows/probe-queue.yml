@@ -3,7 +3,8 @@ name: probe-queue
 # Phase 6, step 1 (docs/design/dynamic-assignment.md): leaves jobs QUEUED on purpose, so that
 # scripts/probe-queue.sh can show what the GitHub API reports for them. The label `probe-queue` is
 # carried by no runner, so the self-hosted jobs wait. The `hosted` job keeps the run in_progress
-# while they wait. Dispatch it, run the probe while the jobs are queued, then CANCEL THE RUN.
+# while they wait. Dispatch it, run `scripts/probe-queue.sh --wait` (it waits for the run to turn
+# in_progress), then CANCEL THE RUN.
 # It never runs on a slot: no runner has the label.
 on:
   workflow_dispatch:

@@ -211,9 +211,12 @@ How to run it:
    `needs` chains and a two-entry matrix) while a hosted job keeps the run `in_progress`. If GitHub
    lists fewer than 5 jobs besides the hosted one, jobs blocked on `needs` are not listed until their
    dependency is done, which is right: such jobs are not demand yet, so the dispatcher must not count them.
-2. In the dev distro, with your own gh login: `scripts/probe-queue.sh <owner>/<repo>`.
+2. In the dev distro, with your own gh login: `scripts/probe-queue.sh --wait <owner>/<repo>`. `--wait`
+   holds the probe back (up to 5 minutes) until the repository has a run with status `in_progress`,
+   which this workflow only has once its hosted job runs; without it, running the probe right after
+   the dispatch finds the run still `queued`.
 3. Inside `gh-runners`, once Actions: read is accepted (`docs/github-app-setup.md`):
-   `sudo scripts/probe-queue.sh --app <owner>/<repo>`.
+   `sudo scripts/probe-queue.sh --app --wait <owner>/<repo>`.
 4. Cancel the run. To see the offline window of a fresh JIT runner (assumed in the idle-runner
    accounting above), run the `--app` probe while a slot is starting up.
 
@@ -242,8 +245,23 @@ so the run itself was still `queued`:
   two requests earlier (it had listed the in-progress runs in between), so this is **consistent with a
   free 304 but not proven**. The probe now compares with the request right before it.
 - **Not yet observed:** a queued job inside a run that is already `in_progress` (run the probe again
-  once the hosted job of the probe workflow is running), and everything about `--app` (Actions: read,
-  the narrowed token, the offline window of a fresh JIT runner).
+  with `--wait`), and everything about `--app` (Actions: read, the narrowed token, the offline window of
+  a fresh JIT runner).
+
+Second probe run (gh login), again against a run whose hosted job had not started (the run was
+`queued`, 4 jobs listed: the `needs` finding holds):
+
+- The conditional request answered **200, not 304**, so conditional requests are not yet confirmed. The
+  likely reason is that the queued list changed between the plain and the conditional request (the
+  first run saw a 304), but the probe could not tell: it made one attempt and did not compare ETags.
+  It now makes three attempts, each a plain request followed at once by a conditional one, and says per
+  attempt whether the ETag changed (the list moved: not a failure) or stayed the same with a 200 (the
+  conditional header was ignored: a real problem). A 304 is only called free when a plain request
+  afterwards shows the decrease as a control.
+- `our runners: none` for the repository: no slot of this host was registered there at the time
+  (the slots are probably assigned to other repositories now), so the offline window and the idle
+  accounting still need an `--app` run while a slot waits on the repository.
+
 
 ## Implementation plan
 
