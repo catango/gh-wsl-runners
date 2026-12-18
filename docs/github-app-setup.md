@@ -46,9 +46,11 @@ uses it. The permission is read-only.
 2. GitHub then asks the account owner to accept the new permission for the installation: open the
    installation page (Settings → Applications → Installed GitHub Apps → your App → Configure, or the
    link in the email GitHub sends) and **Accept new permissions**. Until you do, the installation keeps
-   the old permissions and the API answers 403 `Resource not accessible by integration`.
+   the old permissions: asking for a token with Actions read then fails at once with
+   `HTTP 422 (The permissions requested are not granted to this installation.)`, and a request that
+   gets past that answers 403 `Resource not accessible by integration`.
 3. Check it inside `gh-runners`: `sudo scripts/probe-queue.sh --app <owner>/<repo>` (see
-   `docs/design/dynamic-assignment.md`) reports a 403 with the missing permission by name.
+   `docs/design/dynamic-assignment.md`) says so in both cases: a 422 at the token request (with a hint pointing here) or a 403 on the run list.
 
 ## Fill in the config
 

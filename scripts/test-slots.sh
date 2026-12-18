@@ -398,6 +398,14 @@ check '--app does not use the gh credential' lacks "$LOG/curl.stdin" ghp_fakeuse
 check '--app reports that the App token worked' has <(printf '%s' "$out") 'App token: Actions read and Administration read worked'
 
 reset; probe_env; probe_api; happy_api
+resp POST /app/installations/42/access_tokens 422 '{"message":"The permissions requested are not granted to this installation."}'
+RUNNERS_ENV=$T/probe.env run "$PROBE" --app o/r
+check 'a 422 at the token request (permission not accepted yet) stops the probe (78)' rc_is 78
+check 'the message from GitHub is shown' has <(printf '%s' "$err") 'not granted to this installation'
+check 'and so is a hint about Actions: read and where to read more' bash -c "grep -qF 'needs Actions: read' <<<\"\$1\" && grep -qF 'Adding Actions read' <<<\"\$1\"" _ "$err"
+check 'nothing was asked of the repository API' lacks "$LOG/curl.keys" 'GET__repos_o_r'
+
+reset; probe_env; probe_api; happy_api
 resp GET "$RUNS_Q" 403 '{"message":"Resource not accessible by integration"}'
 RUNNERS_ENV=$T/probe.env run "$PROBE" --app o/r
 check 'a 403 on the run list names the missing Actions permission (78)' bash -c "[[ $rc == 78 ]] && grep -qF 'Actions: read' <<<\"\$1\"" _ "$out"
