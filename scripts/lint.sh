@@ -59,6 +59,7 @@ lint_units() {
     install -D -m 755 "$script" "$STAGE/usr/local/lib/gh-runners/$(basename "$script")"
   done
   install -D -m 644 slots/systemd/gh-runner@.service "$STAGE/etc/systemd/system/gh-runner@.service"
+  install -D -m 644 host/systemd/runners-dispatcher.service "$STAGE/etc/systemd/system/runners-dispatcher.service"
   install -D -m 755 host/runners-mirror.sh "$STAGE/usr/local/sbin/runners-mirror.sh"
   install -D -m 755 host/runners-prune.sh "$STAGE/usr/local/sbin/runners-prune.sh"
   local unit
@@ -76,11 +77,12 @@ lint_units() {
     printf '[Unit]\nDescription=stub %s\n' "$target" >"$STAGE/etc/systemd/system/$target.target"
   done
   printf '[Service]\nExecStart=/usr/bin/dockerd\n' >"$STAGE/etc/systemd/system/docker.service"
-  echo 'systemd-analyze verify: runners-netns.service, docker.service (+ drop-in), gh-runner@1.service, mirror, prune, proxy CA and proxy units'
+  echo 'systemd-analyze verify: runners-netns.service, docker.service (+ drop-in), gh-runner@1.service, dispatcher, mirror, prune, proxy CA and proxy units'
   systemd-analyze verify --root="$STAGE" \
     /etc/systemd/system/runners-netns.service \
     /etc/systemd/system/docker.service \
     /etc/systemd/system/gh-runner@1.service \
+    /etc/systemd/system/runners-dispatcher.service \
     /etc/systemd/system/runners-mirror.service \
     /etc/systemd/system/runners-prune.service \
     /etc/systemd/system/runners-prune.timer \
@@ -93,6 +95,7 @@ lint_units() {
 # systemctl; no network, no Docker).
 lint_test() {
   scripts/test-slots.sh
+  scripts/test-dispatcher.sh
   scripts/test-host.sh
   scripts/test-proxy.sh
   scripts/test-image-entrypoint.sh

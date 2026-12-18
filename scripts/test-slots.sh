@@ -228,6 +228,13 @@ check 'permissions alone leave the repository list out' \
 reset; set_env; happy_api; unset GITHUB_REPO
 run "$LIB/app-token.sh"
 check 'no repository and no permissions: the request has no body' test ! -e "$LOG/curl.body"
+reset; set_env; happy_api; TOKEN_REPOSITORIES=a,b-c,d.e TOKEN_PERMISSIONS=metadata:read run "$LIB/app-token.sh"
+check 'TOKEN_REPOSITORIES narrows the token to several repositories and wins over GITHUB_REPO' \
+  test "$(jq -cS . "$LOG/curl.body")" = '{"permissions":{"metadata":"read"},"repositories":["a","b-c","d.e"]}'
+for bad in 'a,,b' ',a' 'a,' 'a b' 'a/b' '..' 'a,..'; do
+  reset; set_env; happy_api; TOKEN_REPOSITORIES=$bad run "$LIB/app-token.sh"
+  check "TOKEN_REPOSITORIES '$bad' is refused (78) before anything is sent" bash -c "[[ $rc == 78 && ! -e '$LOG/curl.keys' ]]"
+done
 for bad in 'actions' 'actions:admin' 'Actions:read' 'actions:read,' 'actions:read;x:read'; do
   reset; set_env; happy_api; TOKEN_PERMISSIONS=$bad run "$LIB/app-token.sh"
   check "TOKEN_PERMISSIONS '$bad' is refused (78) before anything is sent" bash -c "[[ $rc == 78 && ! -e '$LOG/curl.keys' ]]"
