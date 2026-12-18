@@ -233,7 +233,8 @@ while IFS= read -r line; do
   per_run+=("run $run_id (${run_st}): $(jq -r '.jobs | length' <<<"$HTTP_BODY") jobs listed")
   jq -c --arg rs "$run_st" --argjson mine "$mine" '
     .jobs[]? | (.labels // [] | map(ascii_downcase)) as $l
-    | {rs: $rs, st: .status, assigned: (.runner_id != null), labels: $l,
+    | {rs: $rs, st: .status, assigned: (.runner_id != null and .runner_id != 0),
+       rid: (if .runner_id == null then "null" elif .runner_id == 0 then "zero" else "id" end), labels: $l,
        match: (($l | length) > 0 and ($l | all(. as $x | any($mine[]; . == $x))))}' \
     <<<"$HTTP_BODY" >>"$jobs_file"
 done <"$runs_file"
@@ -263,7 +264,10 @@ jq -r --arg p "$prefix" '
 # --- findings ----------------------------------------------------------------------------------
 queued_in_progress=$(jq -s '[.[] | select(.rs == "in_progress" and .st == "queued")] | length' "$jobs_file")
 queued_all=$(jq -s '[.[] | select(.st == "queued")] | length' "$jobs_file")
-queued_assigned=$(jq -s '[.[] | select(.st == "queued" and .assigned)] | length' "$jobs_file")
+q_null=$(jq -s '[.[] | select(.st == "queued" and .rid == "null")] | length' "$jobs_file")
+q_zero=$(jq -s '[.[] | select(.st == "queued" and .rid == "zero")] | length' "$jobs_file")
+q_id=$(jq -s '[.[] | select(.st == "queued" and .rid == "id")] | length' "$jobs_file")
+running_in_queued=$(jq -s '[.[] | select(.rs == "queued" and .st == "in_progress")] | length' "$jobs_file")
 queued_match=$(jq -s '[.[] | select(.st == "queued" and .match)] | length' "$jobs_file")
 statuses=$(jq -rs '[.[].st] | unique | join(", ")' "$jobs_file")
 
@@ -279,10 +283,15 @@ else
   else
     say '  queued jobs inside in_progress runs: 0  -> not observed (run this again with --wait while the "running" job of the probe workflow has a runner, so that the run is in_progress)'
   fi
-  if ((queued_assigned == 0)); then
-    say '  runner_id of queued jobs: always null'
-  else
-    say "  runner_id of queued jobs: set on $queued_assigned of them  -> the dispatcher must not count those"
+  say "  runner_id of queued jobs: null on $q_null, 0 on $q_zero, a real id on $q_id"
+  if ((q_zero > 0)); then
+    say '    -> 0 (with an empty runner_name) is what GitHub returns for a job that has no runner yet: treat it like null'
+  fi
+  if ((q_id > 0)); then
+    say '    -> a queued job with a real runner id: the dispatcher must not count it'
+  fi
+  if ((running_in_queued > 0)); then
+    say "  runs listed as queued that already have a job in progress: $running_in_queued job(s)  -> the run status stays queued while other jobs wait"
   fi
 fi
 if ((etag_missing)); then

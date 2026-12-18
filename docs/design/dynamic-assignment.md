@@ -70,12 +70,12 @@ Tokens, both held in shell variables and refreshed before they expire (about eve
 
 Every poll cycle (`ASSIGN_POLL_SEC`, default 15), for each eligible repository:
 
-1. `GET /repos/{r}/actions/runs?status=queued` **and** `?status=in_progress`. Both are needed: a run
-   whose first jobs already run keeps `in_progress` while its other jobs (for example matrix entries
-   that wait for a runner) are queued, so `status=queued` alone should miss them (still to be observed,
-   see "Results so far").
+1. `GET /repos/{r}/actions/runs?status=queued` **and** `?status=in_progress`. The probe saw a run with
+   one job in progress and others queued listed under `queued` (see "Results so far"), so the queued
+   scan is the one that matters; the `in_progress` scan is kept as a cheap safeguard until a queued
+   job inside an `in_progress` run has been seen or ruled out.
 2. For each run that changed, `GET /repos/{r}/actions/runs/{id}/jobs` and keep the jobs that are
-   `status=queued`, have no runner assigned, and whose `labels` are a non-empty subset of
+   `status=queued`, have no runner assigned (`runner_id` null or 0), and whose `labels` are a non-empty subset of
    `RUNNER_LABELS` (GitHub compares labels case-insensitively). Jobs for GitHub-hosted labels,
    jobs `waiting` for an environment approval and completed jobs fall out here.
 3. `GET /repos/{r}/actions/runners`: our idle runners are those named
@@ -251,10 +251,6 @@ so the run itself was still `queued`:
   free 304 but not proven**. The probe now compares with the request right before it.
 - The hosted job of the probe workflow was never dispatched on the smoke repository in either run (and
   not in later ones), so the workflow no longer uses one.
-- **Not yet observed:** a queued job inside a run that is already `in_progress` (run the probe again
-  with `--wait`), and everything about `--app` (Actions: read, the narrowed token, the offline window of
-  a fresh JIT runner).
-
 Second probe run (gh login), again against a run whose hosted job had not started (the run was
 `queued`, 4 jobs listed: the `needs` finding holds):
 
@@ -268,6 +264,30 @@ Second probe run (gh login), again against a run whose hosted job had not starte
 - `our runners: none` for the repository: no slot of this host was registered there at the time
   (the slots are probably assigned to other repositories now), so the offline window and the idle
   accounting still need an `--app` run while a slot waits on the repository.
+
+Third and fourth probe runs (gh login, then the App token limited to Actions, Administration and
+Metadata read and to the one repository), taken while a slot ran the `running` job and the other five
+hung on the label no runner has:
+
+- **A run with a job in progress is still reported as `queued`.** The run came back under
+  `status=queued` (and `in_progress: 0`) with one job `in_progress` and three `queued`. So queued jobs
+  of a started run are found by the `status=queued` scan. The `in_progress` scan stays in the
+  dispatcher (one more free request per cycle) until a run with status `in_progress` and a queued
+  job has been seen or ruled out; the probe still reports that case as not observed.
+- **A queued job of a started run has `runner_id: 0` and `runner_name: ""`**, not null (the raw jobs
+  list showed `0` for the three waiting jobs, `55` and the runner's name for the running one). Before
+  any job of the run had started, the same jobs showed null. Unassigned therefore means null **or** 0;
+  the earlier probe tested only for null and wrongly reported the three as assigned. The probe now
+  counts null, 0 and real ids separately.
+- **Conditional requests are confirmed, for both credentials.** Three of three attempts with the gh
+  login and three of three with the installation token answered 304 with the remaining limit unchanged,
+  and every plain request took one off. The dispatcher's polling with `If-None-Match` is free.
+- **The App token works as designed:** Actions read and Administration read, limited to one
+  repository, listed runs, jobs and runners (`Actions: read` had to be accepted for the installation
+  first, see `docs/github-app-setup.md`).
+- `our runners`: the slot's runner showed as `online busy=true` while it ran the job. The offline
+  window of a fresh JIT runner (idle accounting) is still not observed: it needs a probe run a few
+  seconds after a slot has registered, before its container is listening.
 
 
 ## Implementation plan
