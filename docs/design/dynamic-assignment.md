@@ -65,8 +65,10 @@ Tokens, both held in shell variables and refreshed before they expire (about eve
 - **Eligibility token:** `permissions: {metadata: read}`, no repository list. Used once at start and
   hourly for `GET /installation/repositories`.
 - **Poll token:** narrowed to the eligible repositories and to `permissions: {actions: read,
-  administration: read}` (the App must be granted Actions read, see below). This is the only
-  credential the long-lived process holds, and it can neither register runners nor change settings.
+  administration: read, metadata: read}` (the App must be granted Actions read, see below; the probe verified
+  exactly this combination). It is minted by `app-token.sh` with `TOKEN_REPOSITORIES` and
+  `TOKEN_PERMISSIONS`. This is the only credential the long-lived process holds, and it can neither register
+  runners nor change settings.
 
 Every poll cycle (`ASSIGN_POLL_SEC`, default 15), for each eligible repository:
 
@@ -302,6 +304,10 @@ host, a check or acceptance script.
 2. **Dispatcher:** `slots/lib/dispatcher.sh`, `host/systemd/runners-dispatcher.service`, snapshot
    format, stub-`curl` tests (queued in an `in_progress` run, hosted jobs ignored, idle-runner
    accounting including the offline window, stale and public repositories dropped, 304 handling).
+   Status: written and unit-tested (`scripts/test-dispatcher.sh`, mutation-checked, in `scripts/lint.sh`); not yet
+   installed or run on the host (step 4 installs it). The idle-runner count tolerates a fresh JIT runner that is
+   offline until its container connects (offline but registered within `RUNNER_IDLE_TIMEOUT_SEC` + 60 s counts); whether
+   GitHub shows such a runner as offline is still to be observed in the step 4 acceptance.
 3. **Slot claim and idle timeout:** `slots/lib/assign.sh`, `slot-run.sh` dynamic mode, watchdog,
    `slot-cleanup.sh` claim removal; tests for the lock (parallel claimers), claim expiry, stale
    snapshot, oldest-first choice, static mode unchanged.
