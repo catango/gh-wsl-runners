@@ -357,7 +357,7 @@ reset; probe_env; probe_api
 resp GET "$RUNS_P" 200 '{"total_count":0,"workflow_runs":[]}'
 PROBE_POLL_SEC=0 run "$PROBE" --wait=3 o/r
 check '--wait gives up after the time and the probe goes on (0)' rc_is 0
-check 'and says what to look at' has <(printf '%s' "$out") 'none appeared: does the hosted job of the probe workflow start?'
+check 'and says what to look at' has <(printf '%s' "$out") 'none appeared: does a runner take the "running" job of the probe workflow?'
 check 'after three attempts plus the normal request' test "$(grep -c 'status=in_progress' "$LOG/curl.keys")" = 4
 reset; probe_env; probe_api
 run "$PROBE" --wait=abc o/r

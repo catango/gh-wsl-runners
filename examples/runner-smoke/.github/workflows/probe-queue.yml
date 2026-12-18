@@ -1,11 +1,16 @@
 name: probe-queue
 
 # Phase 6, step 1 (docs/design/dynamic-assignment.md): leaves jobs QUEUED on purpose, so that
-# scripts/probe-queue.sh can show what the GitHub API reports for them. The label `probe-queue` is
-# carried by no runner, so the self-hosted jobs wait. The `hosted` job keeps the run in_progress
-# while they wait. Dispatch it, run `scripts/probe-queue.sh --wait` (it waits for the run to turn
-# in_progress), then CANCEL THE RUN.
-# It never runs on a slot: no runner has the label.
+# scripts/probe-queue.sh can show what the GitHub API reports for them.
+#
+# The `running` job needs one runner with the slot labels. It keeps the run in_progress while the
+# other jobs wait, which is the state the probe is after. Provide the runner in one of two ways:
+#   - a slot assigned to this repository (GITHUB_REPO in /etc/gh-runners/slot-N.env), or
+#   - for one job only, scripts/test-image-jit.sh (docs/runner-image.md, step 3).
+# Every other job carries the label `probe-queue`, which no runner has, so it stays queued.
+#
+# Dispatch it, run `scripts/probe-queue.sh --wait` (it waits for the run to turn in_progress), then
+# CANCEL THE RUN: that stops the `running` job and frees its runner.
 on:
   workflow_dispatch:
 
@@ -13,8 +18,8 @@ permissions:
   contents: read
 
 jobs:
-  hosted:
-    runs-on: ubuntu-latest
+  running:
+    runs-on: [self-hosted, wsl-ubuntu-26.04]
     timeout-minutes: 15
     steps:
       - run: sleep 600
@@ -24,8 +29,8 @@ jobs:
     steps:
       - run: echo never runs
 
-  after-hosted:
-    needs: hosted
+  after-running:
+    needs: running
     runs-on: [self-hosted, probe-queue]
     steps:
       - run: echo never runs

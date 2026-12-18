@@ -208,13 +208,18 @@ How to run it:
 
 1. Copy `examples/runner-smoke/.github/workflows/probe-queue.yml` into the private smoke repository
    and dispatch it. It leaves five self-hosted jobs queued on a label no runner has (a plain job, two
-   `needs` chains and a two-entry matrix) while a hosted job keeps the run `in_progress`. If GitHub
-   lists fewer than 5 jobs besides the hosted one, jobs blocked on `needs` are not listed until their
-   dependency is done, which is right: such jobs are not demand yet, so the dispatcher must not count them.
+   `needs` chains and a two-entry matrix) while a `running` job, which sleeps for ten minutes on a
+   runner with the slot labels, keeps the run `in_progress`. That job needs a runner: a slot assigned to
+   the repository (`slot-N.env`, `docs/slots.md`), or a one-off runner started with
+   `scripts/test-image-jit.sh` (`docs/runner-image.md`, step 3) in another terminal. (An earlier version
+   used a GitHub-hosted job for this; on the smoke repository that job was never dispatched, so the run
+   stayed `queued`.) If GitHub lists fewer than 5 jobs besides `running`, jobs blocked on `needs` are not
+   listed until their dependency is done, which is right: such jobs are not demand yet, so the
+   dispatcher must not count them.
 2. In the dev distro, with your own gh login: `scripts/probe-queue.sh --wait <owner>/<repo>`. `--wait`
    holds the probe back (up to 5 minutes) until the repository has a run with status `in_progress`,
-   which this workflow only has once its hosted job runs; without it, running the probe right after
-   the dispatch finds the run still `queued`.
+   which this workflow only has once its `running` job has a runner; without it, running the probe
+   right after the dispatch finds the run still `queued`.
 3. Inside `gh-runners`, once Actions: read is accepted (`docs/github-app-setup.md`):
    `sudo scripts/probe-queue.sh --app --wait <owner>/<repo>`.
 4. Cancel the run. To see the offline window of a fresh JIT runner (assumed in the idle-runner
@@ -244,6 +249,8 @@ so the run itself was still `queued`:
   4991 for the 304 and 4990 for the plain repeat, but the probe compared the 304 with the number from
   two requests earlier (it had listed the in-progress runs in between), so this is **consistent with a
   free 304 but not proven**. The probe now compares with the request right before it.
+- The hosted job of the probe workflow was never dispatched on the smoke repository in either run (and
+  not in later ones), so the workflow no longer uses one.
 - **Not yet observed:** a queued job inside a run that is already `in_progress` (run the probe again
   with `--wait`), and everything about `--app` (Actions: read, the narrowed token, the offline window of
   a fresh JIT runner).
