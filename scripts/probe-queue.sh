@@ -85,7 +85,13 @@ if ((app_mode)); then
   load_env "$env_file"
   # The token is limited to what the dispatcher will need, and to this repository.
   API_AUTH=$(GITHUB_REPO=$name TOKEN_PERMISSIONS=actions:read,administration:read,metadata:read \
-    "$ROOT/slots/lib/app-token.sh") || exit $?
+    "$ROOT/slots/lib/app-token.sh") || {
+    rc=$?
+    log 'hint: if the message above says the permissions are not granted to this installation, the App'
+    log '      needs Actions: read, and the installation has to accept it (docs/github-app-setup.md,'
+    log '      "Adding Actions read")'
+    exit "$rc"
+  }
   token_kind='GitHub App installation token (actions, administration, metadata: read)'
 else
   command -v gh >/dev/null || die_config 'gh not found (or use --app inside gh-runners)'
