@@ -291,10 +291,12 @@ probe_api() {
   q_pairs 304 '' 99 99 98 98 97 97
   resp GET "$RUNS_P" 200 '{"total_count":1,"workflow_runs":[{"id":102}]}' 'x-ratelimit-remaining: 100'
   resp GET /repos/o/r/actions/runs/101/jobs?per_page=100 200 \
-    '{"jobs":[{"status":"queued","runner_id":null,"name":"SECRETJOBNAME","labels":["self-hosted","wsl-ubuntu-26.04"]}]}'
+    '{"jobs":[{"status":"in_progress","runner_id":55,"runner_name":"wsl-3-1","labels":["self-hosted","wsl-ubuntu-26.04"]},
+     {"status":"queued","runner_id":null,"name":"SECRETJOBNAME","labels":["self-hosted","wsl-ubuntu-26.04"]}]}'
   resp GET /repos/o/r/actions/runs/102/jobs?per_page=100 200 \
     '{"jobs":[{"status":"in_progress","runner_id":3,"labels":["ubuntu-latest"]},
               {"status":"queued","runner_id":null,"labels":["self-hosted","probe-queue"]},
+              {"status":"queued","runner_id":0,"runner_name":"","labels":["self-hosted","probe-queue"]},
               {"status":"queued","runner_id":9,"labels":["Self-Hosted","wsl-ubuntu-26.04"]}]}'
   resp GET /repos/o/r/actions/runners?per_page=100 200 \
     '{"runners":[{"name":"wsl-1-1766000000","status":"online","busy":false},
@@ -311,11 +313,14 @@ run "$PROBE" o/r
 check 'the probe runs through (0)' rc_is 0
 check 'it uses the gh credential, sent to curl on stdin only' bash -c "grep -qF ghp_fakeusertoken '$LOG/curl.stdin' && ! grep -qF ghp_fakeusertoken '$LOG/curl.args'"
 check 'it sends the ETag back as If-None-Match' has "$LOG/curl.args" 'If-None-Match: "e1"'
-check 'queued jobs in in_progress runs are counted and reported as confirmed' has <(printf '%s' "$out") 'queued jobs inside in_progress runs: 2  -> CONFIRMED'
-check 'queued jobs are counted, with the ones matching our labels (case-insensitive)' has <(printf '%s' "$out") 'queued jobs: 3, of which 2 match our labels'
-check 'a queued job with a runner assigned is called out' has <(printf '%s' "$out") 'set on 1 of them'
+check 'queued jobs in in_progress runs are counted and reported as confirmed' has <(printf '%s' "$out") 'queued jobs inside in_progress runs: 3  -> CONFIRMED'
+check 'queued jobs are counted, with the ones matching our labels (case-insensitive)' has <(printf '%s' "$out") 'queued jobs: 4, of which 2 match our labels'
+check 'the runner_id of queued jobs is counted by kind (null, 0, a real id)' has <(printf '%s' "$out") 'runner_id of queued jobs: null on 2, 0 on 1, a real id on 1'
+check '0 is explained as no runner yet' has <(printf '%s' "$out") '0 (with an empty runner_name) is what GitHub returns for a job that has no runner yet'
+check 'a queued job with a real runner id is called out' has <(printf '%s' "$out") 'a queued job with a real runner id: the dispatcher must not count it'
+check 'a run listed as queued with a job in progress is reported' has <(printf '%s' "$out") 'runs listed as queued that already have a job in progress: 1 job(s)'
 check 'the statuses seen are listed' has <(printf '%s' "$out") 'job statuses seen: in_progress, queued'
-check 'a job group line shows run status, job status and label set' has <(printf '%s' "$out") 'run=in_progress job=queued assigned=false matches_ours=false labels=[self-hosted,probe-queue] x1'
+check 'a job group line shows run status, job status and label set' has <(printf '%s' "$out") 'run=in_progress job=queued assigned=false matches_ours=false labels=[self-hosted,probe-queue] x2'
 check 'the 304 that cost nothing is confirmed' has <(printf '%s' "$out") 'a 304 did not use up the rate limit, a plain request did: CONFIRMED'
 check 'only our runners are counted, by status and busy' bash -c "grep -qF 'online busy=false x1' <<<\"\$1\" && grep -qF 'offline busy=false x1' <<<\"\$1\" && ! grep -qF 'other-runner' <<<\"\$1\"" _ "$out"
 check 'job names are not printed' lacks <(printf '%s' "$out") SECRETJOBNAME
