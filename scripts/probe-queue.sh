@@ -16,7 +16,7 @@
 #            (sudo scripts/probe-queue.sh --app OWNER/REPO); reads /etc/gh-runners/runners.env
 #            and asks for a token limited to Actions, Administration and Metadata read
 #   --wait   first wait (default 300 s) until the repository has a run with status in_progress,
-#            which the probe-queue workflow only has once its hosted job is running
+#            which the probe-queue workflow only has once its `running` job has a runner
 # Environment: RUNNER_LABELS (default: self-hosted,linux,x64,wsl-ubuntu-26.04), RUNNER_NAME_PREFIX
 #   (default: wsl), RUNNERS_ENV (default: /etc/gh-runners/runners.env), PROBE_MAX_RUNS (default 20),
 #   PROBE_REPORT_DIR (default: /tmp), PROBE_POLL_SEC (--wait poll interval, default 10)
@@ -153,7 +153,7 @@ if ((wait_sec > 0)); then
   if [[ $waited == found ]]; then
     say '  found one'
   else
-    say '  none appeared: does the hosted job of the probe workflow start? (see the Actions tab); going on without'
+    say '  none appeared: does a runner take the "running" job of the probe workflow? (see the Actions tab: it needs a runner with the slot labels); going on without'
   fi
 fi
 
@@ -277,7 +277,7 @@ else
   if ((queued_in_progress > 0)); then
     say "  queued jobs inside in_progress runs: $queued_in_progress  -> CONFIRMED: scanning status=queued runs alone misses them"
   else
-    say '  queued jobs inside in_progress runs: 0  -> not observed (run this again with --wait while the hosted job of the probe workflow is running, so that the run is in_progress)'
+    say '  queued jobs inside in_progress runs: 0  -> not observed (run this again with --wait while the "running" job of the probe workflow has a runner, so that the run is in_progress)'
   fi
   if ((queued_assigned == 0)); then
     say '  runner_id of queued jobs: always null'
