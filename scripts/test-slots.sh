@@ -741,6 +741,18 @@ reset; dyn_env; export RUNNER_REPOS=RA; snap 1 "{\"Ra\":$(ent 1 0 50)}"
 a_claim
 check 'names match without regard to case and keep the snapshot spelling' claimed Ra
 
+reset; dyn_env; export RUNNER_REPOS=' * '; snap 1 "{\"rc\":$(ent 1 0 50),\"ra\":$(ent 1 0 10)}"
+a_claim
+check 'with RUNNER_REPOS=* any repository of the snapshot is claimed, oldest demand first' claimed rc
+reset; dyn_env; export RUNNER_REPOS='*'; snap 1 "{\"rc\":$(ent 1 1 50)}"
+a_claim
+check 'with RUNNER_REPOS=* the unmet count still applies (an idle runner covers the job)' nothing
+for bad in '*,ra' 'ra,*' '**'; do
+  reset; dyn_env; export RUNNER_REPOS=$bad; snap 1 "{\"ra\":$(ent 1 0 50)}"
+  a_claim
+  check "RUNNER_REPOS='$bad' is refused (78), nothing claimed" bash -c "[[ $rc == 78 && ! -e '$RUN/claims/slot-1' ]]"
+done
+
 echo 'assign.sh, registered and configuration'
 reset; dyn_env; snap 1 "{\"ra\":$(ent 1 0 50)}"
 a_claim
@@ -1008,6 +1020,13 @@ check 'and says so' has <(printf '%s' "$out") 'comma separated list'
 reset; conf SLOT_COUNT=1 'RUNNER_REPOS=ra, rb ,rc'; slot_env_file 1 'ASSIGNMENT=dynamic'
 run dsp
 check 'spaces around the names are fine' disp_started
+reset; conf SLOT_COUNT=1 'RUNNER_REPOS=*'; slot_env_file 1 'ASSIGNMENT=dynamic'
+run dsp
+check 'RUNNER_REPOS=* starts the dispatcher' disp_started
+reset; conf SLOT_COUNT=1 'RUNNER_REPOS=*,ra'; slot_env_file 1 'ASSIGNMENT=dynamic'
+run dsp
+check 'a wildcard mixed with names leaves the dispatcher alone' bash -c "! grep -q runners-dispatcher '$LOG/systemctl.calls' 2>/dev/null"
+check 'and says RUNNER_REPOS must be * or a list' has <(printf '%s' "$out") 'RUNNER_REPOS must be * or a comma separated list'
 reset; conf SLOT_COUNT=1 RUNNER_REPOS=ra; slot_env_file 1 'ASSIGNMENT=dynamic'; sed -i '/^RUNNER_IMAGE=/d' "$T/runners.env"
 run dsp
 check 'with the slots not ready the dispatcher is not touched' bash -c "! grep -q 'runners-dispatcher' '$LOG/systemctl.calls'"

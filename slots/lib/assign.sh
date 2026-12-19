@@ -7,7 +7,7 @@
 #
 # Under an exclusive flock the claim step reads the dispatcher's snapshot ($run_dir/demand.json)
 # and the other slots' claims ($run_dir/claims/slot-N, one line "REPO CLAIMED_AT REGISTERED_AT|-"),
-# and for every repository in RUNNER_REPOS computes
+# and for every repository in RUNNER_REPOS (every repository of the snapshot with RUNNER_REPOS=*) computes
 #   unmet = queued - idle_runners - live claims
 # A claim is live from the moment it is written until a snapshot generated after the slot's
 # registration exists (the runner then counts as idle_runners, or is busy with its job), or until
@@ -20,7 +20,7 @@
 # This only picks a repository. repo-guard.sh still checks that it is private before every
 # registration, and the claim never contains anything but a repository name and two timestamps.
 #
-# Env: RUNNER_REPOS (required), optional ASSIGN_MAX_AGE_SEC (60) CLAIM_TTL_SEC (90)
+# Env: RUNNER_REPOS (required; a comma separated list of names, or * for any repository in the snapshot), optional ASSIGN_MAX_AGE_SEC (60) CLAIM_TTL_SEC (90)
 #      ASSIGN_WAIT_SEC (5) GH_RUNNERS_RUN_DIR; for tests ASSIGN_ATTEMPTS (0 = wait for ever, N = give up
 #      with exit 1 after N looks)
 # Exit codes: 0 ok, 1 nothing to claim (only with ASSIGN_ATTEMPTS), 78 configuration (bad slot, bad settings).
@@ -69,16 +69,23 @@ claim_ttl=$(num CLAIM_TTL_SEC 90 1)
 wait_sec=$(num ASSIGN_WAIT_SEC 5 0)
 attempts=$(num ASSIGN_ATTEMPTS 0 0)
 declare -a raw=()
-IFS=, read -ra raw <<<"$RUNNER_REPOS"
 want='[]'
-for r in "${raw[@]}"; do
-  r=${r#"${r%%[![:space:]]*}"}
-  r=${r%"${r##*[![:space:]]}"}
-  [[ -n $r ]] || continue
-  valid_name "$r" || die_config "RUNNER_REPOS has an invalid name: $r"
-  want=$(jq -c --arg r "${r,,}" '. + [$r]' <<<"$want")
-done
-[[ $want != '[]' ]] || die_config 'RUNNER_REPOS lists no repository'
+any_repo=0
+if repos_any "$RUNNER_REPOS"; then
+  # Any-repository mode: whatever the dispatcher put in the snapshot (it only lists the private
+  # repositories of the installation); repo-guard.sh still checks before every registration.
+  any_repo=1
+else
+  IFS=, read -ra raw <<<"$RUNNER_REPOS"
+  for r in "${raw[@]}"; do
+    r=${r#"${r%%[![:space:]]*}"}
+    r=${r%"${r##*[![:space:]]}"}
+    [[ -n $r ]] || continue
+    valid_name "$r" || die_config "RUNNER_REPOS has an invalid name: $r"
+    want=$(jq -c --arg r "${r,,}" '. + [$r]' <<<"$want")
+  done
+  [[ $want != '[]' ]] || die_config 'RUNNER_REPOS lists no repository'
+fi
 
 CLAIMED=''
 WHY=''
@@ -117,10 +124,10 @@ try_claim() {
     WHY='the claims of the other slots are unreadable'
     return 1
   }
-  repo=$(jq -r --argjson claims "$claims" --argjson want "$want" --argjson now "$now" --argjson ttl "$claim_ttl" '
+  repo=$(jq -r --argjson claims "$claims" --argjson want "$want" --argjson any "$any_repo" --argjson now "$now" --argjson ttl "$claim_ttl" '
     .generated_at as $g
     | [.repos | to_entries[]
-       | select((.key | ascii_downcase) as $k | any($want[]; . == $k))
+       | select($any == 1 or ((.key | ascii_downcase) as $k | any($want[]; . == $k)))
        | . as $e
        | ([$claims[] | select(.repo == $e.key and ($now - .claimed_at) < $ttl
                               and (.registered_at == null or .registered_at >= $g))] | length) as $live

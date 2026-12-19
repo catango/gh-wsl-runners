@@ -26,6 +26,7 @@
 # runners; the GitHub App cannot dispatch workflows). It runs `gh` as the user who ran sudo.
 # `split` also needs a second repository in RUNNER_REPOS (SPLIT_REPO, default: the first other entry)
 # with no static slot on it and the same workflow (SMOKE_WORKFLOW; copy the template there).
+# With RUNNER_REPOS=* (any private repository of the installation) SMOKE_REPO and SPLIT_REPO are required.
 #
 # Writes $OUT_DIR (default /tmp/gh-runners-accept6-<time>, mode 0700):
 #   report.txt   what to paste back: PASS/FAIL per check with evidence, owner and host masked
@@ -66,6 +67,7 @@ SMOKE_NAME=
 SPLIT=
 SPLIT_NAME=
 WANT_SPLIT=0
+ANY_REPO=0
 IDLE_TIMEOUT=120
 MAX_AGE=60
 declare -a DYNAMIC=()
@@ -272,6 +274,14 @@ preflight() {
   repos=$(setting 1 RUNNER_REPOS)
   first=${repos%%,*}
   first=${first//[[:space:]]/}
+  if [[ $first == '*' ]]; then
+    ANY_REPO=1
+    first=
+    [[ -n ${SMOKE_REPO:-} ]] || {
+      fail 'RUNNER_REPOS is *: name the smoke repository with SMOKE_REPO'
+      return 1
+    }
+  fi
   SMOKE_NAME=${SMOKE_REPO:-$first}
   SMOKE="$OWNER/$SMOKE_NAME"
   IDLE_TIMEOUT=$(setting 1 RUNNER_IDLE_TIMEOUT_SEC)
@@ -282,13 +292,13 @@ preflight() {
     fail 'GITHUB_OWNER, RUNNER_NAME_PREFIX or RUNNER_REPOS is not set'
     return 1
   fi
-  if ! grep -qiE "(^|,)[[:space:]]*${SMOKE_NAME}[[:space:]]*(,|$)" <<<"$repos"; then
+  if ((!ANY_REPO)) && ! grep -qiE "(^|,)[[:space:]]*${SMOKE_NAME}[[:space:]]*(,|$)" <<<"$repos"; then
     fail "the smoke repository ${SMOKE/$OWNER\//<owner>/} is not in RUNNER_REPOS"
     ok=0
   fi
   if ((WANT_SPLIT)); then
     SPLIT_NAME=${SPLIT_REPO:-}
-    if [[ -z $SPLIT_NAME ]]; then
+    if [[ -z $SPLIT_NAME ]] && ((!ANY_REPO)); then
       local r
       while IFS= read -r r; do
         r=${r//[[:space:]]/}
@@ -299,11 +309,11 @@ preflight() {
       done < <(tr ',' '\n' <<<"$repos")
     fi
     if [[ -z $SPLIT_NAME || ${SPLIT_NAME,,} == "${SMOKE_NAME,,}" ]]; then
-      fail 'split needs a second repository in RUNNER_REPOS (SPLIT_REPO names it)'
+      fail 'split needs a second repository in RUNNER_REPOS (SPLIT_REPO names it; required when RUNNER_REPOS is *)'
       return 1
     fi
     SPLIT="$OWNER/$SPLIT_NAME"
-    if ! grep -qiE "(^|,)[[:space:]]*${SPLIT_NAME}[[:space:]]*(,|$)" <<<"$repos"; then
+    if ((!ANY_REPO)) && ! grep -qiE "(^|,)[[:space:]]*${SPLIT_NAME}[[:space:]]*(,|$)" <<<"$repos"; then
       fail "the split repository ${SPLIT/$OWNER\//<owner>/} is not in RUNNER_REPOS"
       ok=0
     fi

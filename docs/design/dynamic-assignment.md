@@ -35,7 +35,9 @@ others share the dynamic ones.
 A repository is served only when **all** of these hold:
 
 1. It is listed in `RUNNER_REPOS` (comma separated names under `GITHUB_OWNER`). Installing the App on
-   a repository never enables it by itself.
+   a repository never enables it by itself. Exception, opt-in only (amendment, 2026-12-19): with
+   `RUNNER_REPOS=*` every repository of the installation under `GITHUB_OWNER` passes this step, so the
+   App's repository selection is the access list; steps 2 and 3 apply unchanged.
 2. The App installation can access it (`GET /installation/repositories`).
 3. It is private (`private` is `true` in that response).
 
@@ -147,7 +149,7 @@ is rare. Accepted and documented rather than engineered away.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RUNNER_REPOS` | empty | Eligible repositories (names under `GITHUB_OWNER`), required by dynamic slots and the dispatcher |
+| `RUNNER_REPOS` | empty | Eligible repositories (names under `GITHUB_OWNER`), or `*` for every private repository of the installation; required by dynamic slots and the dispatcher |
 | `ASSIGNMENT` | `static` | `static` or `dynamic`; set per slot in `slot-N.env` |
 | `ASSIGN_POLL_SEC` | 15 | Dispatcher poll interval |
 | `ASSIGN_MAX_AGE_SEC` | 60 | A snapshot older than this is not trusted |
@@ -179,8 +181,11 @@ extra permission does not widen what a stolen poll token can do.
   state that survives, with the existing rules.
 - JIT configs never reach the dispatcher or any long-lived process. The slot token stays narrowed to
   one repository.
-- Eligibility is an explicit list, so a newly created private repository with the App installed does
-  not receive runners until it is added to `RUNNER_REPOS`.
+- Eligibility is an explicit list by default, so a newly created private repository with the App installed
+  does not receive runners until it is added to `RUNNER_REPOS`. With `RUNNER_REPOS=*` (opt-in) it does,
+  within the hour: whoever can install the App on a private repository then also grants it runners, and
+  its workflows can run on this host (the same trust as a listed repository, minus the host edit). The
+  public-repository refusal does not depend on the list.
 - `demand.json` and the claims hold repository names and counts only, in the 0700 runtime directory.
 - A dead dispatcher stops dynamic slots from taking work (visible in the journal and in the check
   script); it cannot make a slot register on an unchecked repository. Static slots are unaffected.
