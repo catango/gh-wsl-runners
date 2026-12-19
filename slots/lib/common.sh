@@ -60,6 +60,12 @@ valid_name() {
   [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != . && $1 != .. ]]
 }
 
+# repos_any VALUE: true when RUNNER_REPOS is the single wildcard `*`: every private repository the
+# App is installed on (Phase 6, any-repository mode). Anything else is a list of names.
+repos_any() {
+  [[ $1 =~ ^[[:space:]]*\*[[:space:]]*$ ]]
+}
+
 # Sets WORKDIR (a private temp dir for response headers). Call it directly, never in $(...):
 # a subshell would run the cleanup trap on exit and delete the directory again.
 ensure_workdir() {

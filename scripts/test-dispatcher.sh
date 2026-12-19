@@ -294,8 +294,27 @@ run "$D"
 check 'the second page of the installation is read' test "$(count_keys 'installation_repositories?per_page=100&page=2')" = 1
 check 'and its repositories are served' test "$(repos_of)" = "$EXPECTED"
 
+echo 'any repository (RUNNER_REPOS=*)'
+setup
+export RUNNER_REPOS=' * '
+d=/repos/o/r6/actions
+getj "$d/runs?status=queued&per_page=100" '{"total_count":0,"workflow_runs":[]}'
+getj "$d/runs?status=in_progress&per_page=100" '{"total_count":0,"workflow_runs":[]}'
+getj "$d/runners?per_page=100" '{"runners":[]}'
+run "$D"
+check 'a cycle succeeds' rc_is 0
+check 'every private repository of the owner is served, listed or not' \
+  test "$(jq -S -c '.repos | keys' "$SNAP")" = '["r1","r2","r6"]'
+check 'the counts are those of the explicit list' test "$(jq -S -c '.repos.r1' "$SNAP")" = "$(jq -S -c .r1 <<<"$EXPECTED")"
+check 'a public or foreign repository is never polled' bash -c "! grep -E '_repos_o_(r3|r4|r5)_' '$LOG/curl.keys'"
+check 'the polling token is narrowed to the private repositories of the installation' \
+  test "$(sed -n 2p "$LOG/curl.body" | jq -S -c .repositories)" = '["r1","r2","r6"]'
+check 'the journal says that it serves every repository' has "$T/err" 'RUNNER_REPOS=*'
+check 'a repository that is not private is still reported' has "$T/err" 'not private: r3'
+check '"not installed" is never reported (nothing is named)' bash -c "! grep -q 'not installed for the App' '$T/err'"
+
 echo 'configuration'
-for bad in '' ',,' 'a b' 'a/b' '..' 'r1,..'; do
+for bad in '' ',,' 'a b' 'a/b' '..' 'r1,..' '*,r1' 'r1,*' '**' 'r*'; do
   setup
   export RUNNER_REPOS=$bad
   run "$D"

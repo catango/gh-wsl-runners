@@ -4,7 +4,9 @@
 # in dynamic mode read. Long-running (runners-dispatcher.service); it never registers a runner and
 # never sees a JIT config.
 #
-# Eligible: listed in RUNNER_REPOS, installed for the App, private. Re-checked every hour.
+# Eligible: listed in RUNNER_REPOS (or any, with RUNNER_REPOS=*), installed for the App, private.
+# Re-checked every hour, so a repository the App is newly installed on is picked up within the hour
+# in any-repository mode.
 # Each cycle (ASSIGN_POLL_SEC), per eligible repository, with conditional requests (a 304 is free):
 #   runs with status queued and in_progress -> their jobs -> queued jobs without a runner
 #   (runner_id null or 0) whose labels are a non-empty subset of RUNNER_LABELS; and the runners:
@@ -20,7 +22,8 @@
 #   polling:     actions, administration and metadata read, narrowed to the eligible repositories
 #
 # Env (runners.env): GITHUB_OWNER GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_KEY_FILE
-#   RUNNER_LABELS RUNNER_NAME_PREFIX RUNNER_REPOS (comma separated names under GITHUB_OWNER)
+#   RUNNER_LABELS RUNNER_NAME_PREFIX RUNNER_REPOS (comma separated names under GITHUB_OWNER, or * for
+#   every private repository the App is installed on)
 # Optional: ASSIGN_POLL_SEC (15) ASSIGN_MAX_AGE_SEC (60: how long a repository's last good result is
 #   reused when its poll fails) ASSIGN_MAX_RUNS (20: runs looked at per status and repository)
 #   RUNNER_IDLE_TIMEOUT_SEC (120) FAILURE_BACKOFF_SEC (30)
@@ -56,16 +59,23 @@ prefix=$RUNNER_NAME_PREFIX
 mine=$(jq -cn --arg l "$RUNNER_LABELS" '$l | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase) | map(select(length > 0))')
 
 declare -a wanted=() raw_repos=()
-IFS=, read -ra raw_repos <<<"$RUNNER_REPOS"
-for r in "${raw_repos[@]}"; do
-  r=${r#"${r%%[![:space:]]*}"}
-  r=${r%"${r##*[![:space:]]}"}
-  [[ -n $r ]] || continue
-  valid_name "$r" || die_config "RUNNER_REPOS has an invalid name: $r"
-  wanted+=("${r,,}")
-done
-((${#wanted[@]} > 0)) || die_config 'RUNNER_REPOS lists no repository'
-wanted_json=$(printf '%s\n' "${wanted[@]}" | jq -Rcs 'split("\n") | map(select(length > 0)) | unique')
+any_repo=0
+if repos_any "$RUNNER_REPOS"; then
+  # Any-repository mode: every private repository of the installation under GITHUB_OWNER.
+  any_repo=1
+  wanted_json='[]'
+else
+  IFS=, read -ra raw_repos <<<"$RUNNER_REPOS"
+  for r in "${raw_repos[@]}"; do
+    r=${r#"${r%%[![:space:]]*}"}
+    r=${r%"${r##*[![:space:]]}"}
+    [[ -n $r ]] || continue
+    valid_name "$r" || die_config "RUNNER_REPOS has an invalid name: $r"
+    wanted+=("${r,,}")
+  done
+  ((${#wanted[@]} > 0)) || die_config 'RUNNER_REPOS lists no repository'
+  wanted_json=$(printf '%s\n' "${wanted[@]}" | jq -Rcs 'split("\n") | map(select(length > 0)) | unique')
+fi
 
 umask 077
 ensure_workdir
@@ -153,9 +163,9 @@ refresh_eligibility() {
     page=$((page + 1))
   done
   API_AUTH=''
-  res=$(jq -c --argjson want "$wanted_json" --arg owner "$owner_lc" '
+  res=$(jq -c --argjson want "$wanted_json" --argjson any "$any_repo" --arg owner "$owner_lc" '
     [.[] | select((.owner | ascii_downcase) == $owner)] as $inst
-    | [$inst[] | select((.name | ascii_downcase) as $n | any($want[]; . == $n))] as $hit
+    | [$inst[] | select($any == 1 or ((.name | ascii_downcase) as $n | any($want[]; . == $n)))] as $hit
     | {eligible: [$hit[] | select(.private == true) | .name],
        public: [$hit[] | select(.private != true) | .name],
        missing: [$want[] | select(. as $w | any($inst[]; (.name | ascii_downcase) == $w) | not)]}' <<<"$all")
@@ -239,7 +249,11 @@ token_at=-1
 need_token=1
 poll_token=''
 cycle=0
-log "started: ${#wanted[@]} repository name(s) in RUNNER_REPOS, poll every ${poll}s"
+if ((any_repo)); then
+  log "started: every private repository of the installation (RUNNER_REPOS=*), poll every ${poll}s"
+else
+  log "started: ${#wanted[@]} repository name(s) in RUNNER_REPOS, poll every ${poll}s"
+fi
 while :; do
   cycle=$((cycle + 1))
   now=$(date +%s)

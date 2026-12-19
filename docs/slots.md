@@ -150,7 +150,8 @@ installed on them.
 **Enable:**
 
 1. In `/etc/gh-runners/runners.env` set `RUNNER_REPOS` (names under `GITHUB_OWNER`, comma separated;
-   the App being installed on a repository never enables it by itself). The other settings
+   the App being installed on a repository never enables it by itself), or `RUNNER_REPOS=*` to serve
+   **every private repository the App is installed on** (any-repository mode, see below). The other settings
    (`ASSIGN_POLL_SEC`, `ASSIGN_MAX_AGE_SEC`, `CLAIM_TTL_SEC`, `RUNNER_IDLE_TIMEOUT_SEC`) have defaults;
    see `config/runners.env.example`.
 2. In `/etc/gh-runners/slot-N.env` (root, 0600) of each slot you want dynamic: `ASSIGNMENT=dynamic`.
@@ -162,6 +163,17 @@ installed on them.
 5. `sudo scripts/check-phase6.sh` (read-only). It also tries the narrow token the idle watchdog uses
    (administration and metadata read) against GitHub: this is the first time that permission subset
    is exercised, so a failure there is worth a look before the scenarios.
+
+**Any-repository mode (`RUNNER_REPOS=*`).** The dispatcher then serves every repository of the installation
+under `GITHUB_OWNER` that is private; the App's repository selection (GitHub: Settings, Applications,
+Configure) becomes the access list. Install the App on a new private repository and its jobs get a
+runner without touching the host; the dispatcher notices it at its next eligibility check (hourly), or
+restart `runners-dispatcher` to pick it up at once. A repository the App can reach that is public is
+never served (named once in the journal), and `repo-guard.sh` still checks before every registration.
+It only applies to dynamic slots: static slots keep their `GITHUB_REPO`. To keep a repository away, do
+not install the App on it, or list the repositories explicitly. `*` cannot be mixed with names.
+The repositories need the workflow labels (`RUNNER_LABELS`, for example `wsl-ubuntu-26.04`) like
+before. With `*`, `accept-phase6.sh` needs `SMOKE_REPO` (and `SPLIT_REPO` for `split`).
 
 **Acceptance:** `sudo scripts/accept-phase6.sh` runs `idle`, `claim`, `timeout` and `stale` in that
 order (name scenarios to run fewer, or `split`, which is not in the default list). For the run, make every slot that could serve the smoke

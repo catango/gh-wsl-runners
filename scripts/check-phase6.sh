@@ -27,6 +27,7 @@ FAIL=0
 OWNER=
 SLOT_COUNT=3
 declare -a DYNAMIC=() STATIC=() REPOS=()
+ANY_REPO=0
 
 pass() {
   printf '[PASS] %s\n' "$1"
@@ -116,11 +117,14 @@ check_config() {
   raw=$(global RUNNER_REPOS)
   if [[ -z $raw ]]; then
     fail 'RUNNER_REPOS is not set (the dispatcher and dynamic slots need it)'
+  elif [[ $raw =~ ^[[:space:]]*\*[[:space:]]*$ ]]; then
+    ANY_REPO=1
+    pass 'RUNNER_REPOS=*: every private repository the App is installed on is served'
   elif [[ $raw =~ ^[[:space:]]*[A-Za-z0-9._-]+([[:space:]]*,[[:space:]]*[A-Za-z0-9._-]+)*[[:space:]]*$ ]]; then
     IFS=, read -ra REPOS <<<"${raw//[[:space:]]/}"
     pass "RUNNER_REPOS lists ${#REPOS[@]} repositories: ${REPOS[*]}"
   else
-    fail 'RUNNER_REPOS is not a comma separated list of repository names'
+    fail 'RUNNER_REPOS is neither * nor a comma separated list of repository names'
   fi
   for ((n = 1; n <= SLOT_COUNT; n++)); do
     a=$(setting "$n" ASSIGNMENT)
@@ -216,7 +220,9 @@ check_snapshot() {
       fail "RUNNER_REPOS entry $name is not in the snapshot: not installed for the App, not private, or the poll was refused (the dispatcher journal says 'not served' or 'refused')"
     fi
   done
-  if jq -e --argjson want "$(printf '%s\n' "${REPOS[@]:-}" | tr '[:upper:]' '[:lower:]' | jq -Rsc 'split("\n") | map(select(length > 0))')" \
+  if ((ANY_REPO)); then
+    pass "any-repository mode: the snapshot holds $(jq '.repos | length' "$snap") private repositories of the installation"
+  elif jq -e --argjson want "$(printf '%s\n' "${REPOS[@]:-}" | tr '[:upper:]' '[:lower:]' | jq -Rsc 'split("\n") | map(select(length > 0))')" \
     '[.repos | keys[] | ascii_downcase | select(. as $k | $want | index($k) | not)] | length == 0' "$snap" >/dev/null 2>&1; then
     pass 'the snapshot holds no repository outside RUNNER_REPOS'
   else
@@ -287,8 +293,9 @@ check_watchdog_token() {
   section 'Idle watchdog token (read-only API call with the narrow permissions the watchdog uses)'
   local repo list rc=0
   repo=${REPOS[0]:-}
+  if ((ANY_REPO)); then repo=$(jq -r '.repos | keys[0] // empty' "$RUN_DIR/demand.json" 2>/dev/null || true); fi
   [[ -n $repo ]] || {
-    fail 'no repository to try (RUNNER_REPOS is empty)'
+    fail 'no repository to try (RUNNER_REPOS is empty, or with * the snapshot holds none)'
     return
   }
   # shellcheck disable=SC2016  # the single-quoted script is meant to expand in the inner bash

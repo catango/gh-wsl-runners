@@ -349,8 +349,8 @@ configure_dispatcher() {
     fi
     return
   fi
-  if [[ ! $repos =~ ^[[:space:]]*[A-Za-z0-9._-]+([[:space:]]*,[[:space:]]*[A-Za-z0-9._-]+)*[[:space:]]*$ ]]; then
-    log 'RUNNER_REPOS must be a comma separated list of repository names; the dispatcher stays as it is'
+  if [[ ! $repos =~ ^[[:space:]]*\*[[:space:]]*$ && ! $repos =~ ^[[:space:]]*[A-Za-z0-9._-]+([[:space:]]*,[[:space:]]*[A-Za-z0-9._-]+)*[[:space:]]*$ ]]; then
+    log 'RUNNER_REPOS must be * or a comma separated list of repository names; the dispatcher stays as it is'
     return
   fi
   systemctl enable "$unit" >/dev/null 2>&1
