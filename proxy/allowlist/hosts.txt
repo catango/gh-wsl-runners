@@ -10,3 +10,4 @@ registry.npmjs.org
 repo.maven.apache.org
 static.rust-lang.org
 proxy.golang.org
+cdn.playwright.dev
