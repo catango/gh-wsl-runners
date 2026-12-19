@@ -382,6 +382,11 @@ repositories in `RUNNER_REPOS`, the smoke workflow with six matrix jobs.
   written the snapshot yet (the check now waits up to 90 s), and the dispatcher's stop logged `Failed with
   result 'exit-code'` because the unit did not list exit 143 as success (`SuccessExitStatus=143`; the next
   stop logged `Deactivated successfully`).
+  `accept-phase6.sh` (`idle`, `claim`, `timeout`, `stale`, with `SMOKE_REPO` set) passed 23 of 23 in that mode:
+  a slot claimed the demand 26 s after the dispatch; six of six jobs succeeded on six distinct dynamic
+  runners, three at once (three dynamic slots), and the run took 68 s; the watchdog stopped the idle
+  runners of all three slots; with the dispatcher stopped nothing was claimed in 80 s and claims resumed
+  10 s after it started.
 - Not yet measured on the host: `split` (jobs queued in two repositories, oldest first; the scenario is written, the
   choice itself is covered by `scripts/test-slots.sh`), `guard` (a listed repository turned public; covered by tests and, for the
   static path, by Phase 3) and the median queue-to-start comparison of the latency report (one
