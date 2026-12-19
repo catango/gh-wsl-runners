@@ -1,6 +1,6 @@
 # Phase 6 – Demand-based runner assignment
 
-**Status:** proposed design, written in four steps (see "Implementation plan") but not yet run on a host, and not yet approved as a decision. `CLAUDE.md` (Phase 6) summarises it
+**Status:** approved design (2026-12-19), written in four steps (see "Implementation plan") and accepted on the host on 2026-12-19 (see "Results on the host"). `CLAUDE.md` (Phase 6) summarises it
 once approved and tracks progress. Nothing in this document changes the behaviour of a host until a
 slot is switched to `dynamic` mode in its `slot-N.env`.
 
@@ -310,7 +310,7 @@ host, a check or acceptance script.
    Status: written and unit-tested (`scripts/test-dispatcher.sh`, mutation-checked, in `scripts/lint.sh`); not yet
    installed or run on the host (step 4 installs it). The idle-runner count tolerates a fresh JIT runner that is
    offline until its container connects (offline but registered within `RUNNER_IDLE_TIMEOUT_SEC` + 60 s counts); whether
-   GitHub shows such a runner as offline is still to be observed in the step 4 acceptance.
+   GitHub shows such a runner as offline was observed in the step 4 acceptance: it does (see "Results on the host").
 3. **Slot claim and idle timeout:** `slots/lib/assign.sh`, `slot-run.sh` dynamic mode, watchdog,
    `slot-cleanup.sh` claim removal; tests for the lock (parallel claimers), claim expiry, stale
    snapshot, oldest-first choice, static mode unchanged.
@@ -327,7 +327,7 @@ host, a check or acceptance script.
    shape, permission, unit state, snapshot age and content), `scripts/accept-phase6.sh`,
    `docs/slots.md` section, `CLAUDE.md` status.
    Status: written (`install.sh` with tests in `scripts/test-slots.sh`, `scripts/check-phase6.sh`, `scripts/accept-phase6.sh`,
-   `docs/slots.md` section 6); the checks and the acceptance run on the host and are the human's. `check-phase3.sh` now
+   `docs/slots.md` section 6); the checks and the acceptance ran on the host (2026-12-19, see "Results on the host"). `check-phase3.sh` now
    treats a dynamic slot with no container as idle, not failed.
 
 ## Acceptance (human, on the real host)
@@ -344,6 +344,33 @@ host, a check or acceptance script.
 6. `accept-phase6.sh guard`: a listed public repository is never polled or registered on.
 7. Latency report: median queue-to-start for a dynamic slot against a static one, so the cost in the
    table above is measured rather than assumed.
+
+### Results on the host (2026-12-19)
+
+The implemented scenarios are `idle`, `claim`, `timeout` and `stale` (the list above was the plan;
+`claim` covers `skew`). Setup: two dynamic slots and one static slot on another repository, three
+repositories in `RUNNER_REPOS`, the smoke workflow with six matrix jobs.
+
+- `check-phase6.sh` passed 35 of 35 (after a first run that failed 20 of 27 only because the slots
+  were made dynamic before `RUNNER_REPOS` was set: they stopped with exit 78 as designed, and
+  `install.sh` reset and restarted them once it was set). It also showed that a token limited to
+  `administration:read` and `metadata:read` lists the runners, so the watchdog's permission subset
+  works, and that the dispatcher counted the static slot's waiting runner as idle.
+- `accept-phase6.sh` passed 23 of 23:
+  - `idle`: no container, registration or claim while nothing is queued.
+  - `claim`: a slot claimed the demand 26 s after the dispatch (poll interval plus claim); six of six
+    jobs succeeded on six distinct dynamic runners, never more than two at once; the run took 93 s,
+    about 28 s per round of two jobs, which is the static slots' cycle; the slots returned to idle.
+  - **A fresh JIT runner is first listed as `offline`** (all six, sampled every 2 s from +4 s), so the
+    idle-runner window (`RUNNER_IDLE_TIMEOUT_SEC` + 60 s) is needed and works.
+  - `timeout`: after cancelling the run right after the first claim, the watchdog stopped both idle
+    runners (`took no job`), the registrations were gone and the slots were idle again within the limit.
+  - `stale`: with the dispatcher stopped the snapshot is removed, nothing was claimed in 80 s and the
+    slots warned; claims resumed 8 s after the dispatcher started.
+- Not yet measured on the host: `split` (jobs queued in two repositories, oldest first; covered by
+  `scripts/test-slots.sh`), `guard` (a listed repository turned public; covered by tests and, for the
+  static path, by Phase 3) and the median queue-to-start comparison of the latency report (one
+  sample above: 26 s to the claim, then the usual registration time).
 
 ## Decisions taken in this design
 

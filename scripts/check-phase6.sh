@@ -171,7 +171,13 @@ check_dispatcher() {
     *) fail "$DISPATCHER_UNIT is $state" ;;
   esac
   restarts=$(systemctl show "$DISPATCHER_UNIT" -p NRestarts --value)
-  if [[ $restarts =~ ^[0-9]+$ ]] && ((restarts <= 1)); then pass "the dispatcher restarted $restarts times since it was started"; else fail "the dispatcher restarted ${restarts:-?} times (a loop? see the journal)"; fi
+  if [[ $state != active ]]; then
+    : # the restart count says nothing about a unit that is not running
+  elif [[ $restarts =~ ^[0-9]+$ ]] && ((restarts <= 1)); then
+    pass "the dispatcher restarted $restarts times since it was started"
+  else
+    fail "the dispatcher restarted ${restarts:-?} times (a loop? see the journal)"
+  fi
   systemctl show "$DISPATCHER_UNIT" -p ActiveState,SubState,Result,ExecMainStatus,NRestarts | indent
 }
 
