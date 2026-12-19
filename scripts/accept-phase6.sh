@@ -2,7 +2,8 @@
 # Phase 6 acceptance scenarios (docs/slots.md, "Demand-based slots"), automated, with the evidence
 # captured in a report. Runs inside the gh-runners distro, from a checkout, through sudo from your
 # own login:
-#   sudo scripts/accept-phase6.sh [idle] [claim] [timeout] [stale]     (no argument: all four, in that order)
+#   sudo scripts/accept-phase6.sh [idle] [claim] [timeout] [stale] [split]
+#       (no argument: idle, claim, timeout and stale in that order; split is explicit, it needs a second repository)
 #
 #   idle     with no demand the dynamic slots hold no container, no registration and no claim
 #   claim    a smoke run is served by dynamic slots only: every job succeeds on a dynamic slot's runner,
@@ -13,22 +14,31 @@
 #            job and the idle watchdog stops it; the slot returns to waiting
 #   stale    with the dispatcher stopped the dynamic slots do not claim anything (no snapshot), and
 #            they claim again once it runs (the dispatcher is restarted afterwards, also on Ctrl-C)
+#   split    jobs are queued in two repositories while the dispatcher is stopped (the second repository
+#            first, the smoke repository SPLIT_GAP seconds later); once it runs, the first claims go to
+#            the older demand, every job of both runs succeeds on a distinct dynamic runner, at most as
+#            many jobs run at once as there are dynamic slots, at most (slots - 1) jobs of the older run
+#            start after the first job of the newer one, and the slots go back to idle
 #
 # Needs: at least one slot with ASSIGNMENT=dynamic, RUNNER_REPOS listing the smoke repository, no
 # static slot on that repository (a static slot would take the jobs first and blur the result), the
 # dispatcher running, and your own `gh` login (it starts and cancels the smoke workflow and lists
 # runners; the GitHub App cannot dispatch workflows). It runs `gh` as the user who ran sudo.
+# `split` also needs a second repository in RUNNER_REPOS (SPLIT_REPO, default: the first other entry)
+# with no static slot on it and the same workflow (SMOKE_WORKFLOW; copy the template there).
 #
 # Writes $OUT_DIR (default /tmp/gh-runners-accept6-<time>, mode 0700):
 #   report.txt   what to paste back: PASS/FAIL per check with evidence, owner and host masked
 #   jobs.json    raw job list of the claim run (contains repository URLs: keep it local)
+#   jobs-split-smoke.json, jobs-split-other.json   the same for the two runs of split
 # It never reads the App key, never mints a token and never prints one. It does change the host
 # while it runs: it dispatches smoke workflow runs, cancels them, and stops and starts
 # runners-dispatcher.service during `stale`.
 #
 # Settings through the environment: SMOKE_REPO (default: the first entry of RUNNER_REPOS),
 # SMOKE_WORKFLOW (default runner-smoke-test), EXPECTED_JOBS (default 6, the matrix size of the smoke
-# workflow), CLAIM_TIMEOUT and RUN_TIMEOUT (seconds), OUT_DIR.
+# workflow), CLAIM_TIMEOUT and RUN_TIMEOUT (seconds), SPLIT_REPO, SPLIT_GAP (seconds between the two
+# dispatches of split, default 30), OUT_DIR.
 # Helpers called through wait_until and the EXIT trap look unreachable to shellcheck.
 # shellcheck disable=SC2317
 set -euo pipefail
@@ -43,6 +53,7 @@ SMOKE_WORKFLOW=${SMOKE_WORKFLOW:-runner-smoke-test}
 EXPECTED_JOBS=${EXPECTED_JOBS:-6}
 CLAIM_TIMEOUT=${CLAIM_TIMEOUT:-120}
 RUN_TIMEOUT=${RUN_TIMEOUT:-900}
+SPLIT_GAP=${SPLIT_GAP:-30}
 DISPATCHER=runners-dispatcher.service
 
 PASS=0
@@ -52,6 +63,9 @@ OWNER=
 PREFIX=
 SMOKE=
 SMOKE_NAME=
+SPLIT=
+SPLIT_NAME=
+WANT_SPLIT=0
 IDLE_TIMEOUT=120
 MAX_AGE=60
 declare -a DYNAMIC=()
@@ -114,10 +128,17 @@ wait_until() {
 }
 
 # refresh_runners: RUNNER_LIST = "name status busy=bool" per runner registered on the smoke
-# repository. Fails if the API call fails, so an outage is never read as "no runners".
+# repository (and on the split repository when split runs). Fails if an API call fails, so an
+# outage is never read as "no runners".
 refresh_runners() {
-  RUNNER_LIST=$(gh_user api "repos/$SMOKE/actions/runners?per_page=100" \
-    --jq '.runners[] | "\(.name) \(.status) busy=\(.busy)"' 2>/dev/null) || return 1
+  local repo list
+  RUNNER_LIST=
+  for repo in "$SMOKE" "$SPLIT"; do
+    [[ -n $repo ]] || continue
+    list=$(gh_user api "repos/$repo/actions/runners?per_page=100" \
+      --jq '.runners[] | "\(.name) \(.status) busy=\(.busy)"' 2>/dev/null) || return 1
+    RUNNER_LIST+=$list$'\n'
+  done
 }
 
 # dyn_regex: matches the name of a runner a dynamic slot registered.
@@ -158,49 +179,54 @@ all_idle() {
   ! grep -Eq "$(dyn_regex | sed 's/\$$/ /')" <<<"$RUNNER_LIST"
 }
 
+# list_run_ids REPO: run ids of the smoke workflow in REPO (owner/name).
 list_run_ids() {
-  gh_user run list --repo "$SMOKE" --workflow "$SMOKE_WORKFLOW" -L 30 --json databaseId --jq '.[].databaseId' 2>/dev/null
+  gh_user run list --repo "$1" --workflow "$SMOKE_WORKFLOW" -L 30 --json databaseId --jq '.[].databaseId' 2>/dev/null
 }
 
-# dispatch: starts the smoke workflow; RUN_ID = the new run.
+# dispatch [REPO]: starts the smoke workflow in REPO (default: the smoke repository); RUN_ID = the new run.
 new_run() {
   local ids
-  ids=$(list_run_ids) || return 1
+  ids=$(list_run_ids "$1") || return 1
   RUN_ID=$(grep -vxF "$BEFORE_IDS" <<<"$ids" | head -1) || true
   [[ -n $RUN_ID ]]
 }
 dispatch() {
-  BEFORE_IDS=$(list_run_ids) || BEFORE_IDS=
-  if ! gh_user workflow run "$SMOKE_WORKFLOW" --repo "$SMOKE" >/dev/null 2>&1; then
-    fail "could not start workflow $SMOKE_WORKFLOW"
+  local repo=${1:-$SMOKE}
+  BEFORE_IDS=$(list_run_ids "$repo") || BEFORE_IDS=
+  if ! gh_user workflow run "$SMOKE_WORKFLOW" --repo "$repo" >/dev/null 2>&1; then
+    fail "could not start workflow $SMOKE_WORKFLOW in ${repo/$OWNER\//<owner>/}"
     return 1
   fi
-  if ! wait_until 90 3 new_run; then
+  if ! wait_until 90 3 new_run "$repo"; then
     fail 'the new workflow run did not appear within 90s'
     return 1
   fi
-  DISPATCHED+=("$RUN_ID")
-  note "started $SMOKE_WORKFLOW, run id $RUN_ID"
+  DISPATCHED+=("$repo $RUN_ID")
+  note "started $SMOKE_WORKFLOW in ${repo/$OWNER\//<owner>/}, run id $RUN_ID"
 }
 
-run_completed() { [[ $(gh_user run view "$1" --repo "$SMOKE" --json status --jq .status 2>/dev/null) == completed ]]; }
-cancel_run() { gh_user run cancel "$1" --repo "$SMOKE" >/dev/null 2>&1 || true; }
+# run_completed ID [REPO], cancel_run ID [REPO]: REPO defaults to the smoke repository.
+run_completed() { [[ $(gh_user run view "$1" --repo "${2:-$SMOKE}" --json status --jq .status 2>/dev/null) == completed ]]; }
+cancel_run() { gh_user run cancel "$1" --repo "${2:-$SMOKE}" >/dev/null 2>&1 || true; }
 
 journal_since() {
   { journalctl -u "$1" --since "$2" --no-pager -o cat 2>&1 || true; } | indent
 }
 
-smoke_idle() {
+# repo_idle REPO LABEL: no queued or running workflow runs in REPO.
+repo_idle() {
   local queued running
-  queued=$(gh_user run list --repo "$SMOKE" --status queued --json databaseId --jq length 2>/dev/null) || queued='?'
-  running=$(gh_user run list --repo "$SMOKE" --status in_progress --json databaseId --jq length 2>/dev/null) || running='?'
+  queued=$(gh_user run list --repo "$1" --status queued --json databaseId --jq length 2>/dev/null) || queued='?'
+  running=$(gh_user run list --repo "$1" --status in_progress --json databaseId --jq length 2>/dev/null) || running='?'
   if [[ $queued == 0 && $running == 0 ]]; then
-    pass 'no queued or running workflow runs in the smoke repository'
+    pass "no queued or running workflow runs in the $2 repository"
     return 0
   fi
-  fail "the smoke repository has $queued queued and $running running workflow runs: wait for them or cancel them, then run this again"
+  fail "the $2 repository has $queued queued and $running running workflow runs: wait for them or cancel them, then run this again"
   return 1
 }
+smoke_idle() { repo_idle "$SMOKE" smoke; }
 
 # shellcheck disable=SC2016  # $e is a jq variable
 JQ_MAX_CONCURRENT='[.jobs[] | select(.started_at and .completed_at) | ({t: .started_at, d: 1}, {t: .completed_at, d: -1})]
@@ -209,13 +235,15 @@ JQ_MAX_CONCURRENT='[.jobs[] | select(.started_at and .completed_at) | ({t: .star
   | .max'
 
 cleanup() {
-  local id
+  local entry repo id
   if [[ $STOPPED_DISPATCHER == 1 ]]; then
     systemctl start "$DISPATCHER" 2>/dev/null || true
   fi
-  for id in "${DISPATCHED[@]:-}"; do
-    [[ -n $id ]] || continue
-    run_completed "$id" 2>/dev/null || cancel_run "$id"
+  for entry in "${DISPATCHED[@]:-}"; do
+    [[ -n $entry ]] || continue
+    repo=${entry% *}
+    id=${entry##* }
+    run_completed "$id" "$repo" 2>/dev/null || cancel_run "$id" "$repo"
   done
 }
 
@@ -258,15 +286,50 @@ preflight() {
     fail "the smoke repository ${SMOKE/$OWNER\//<owner>/} is not in RUNNER_REPOS"
     ok=0
   fi
+  if ((WANT_SPLIT)); then
+    SPLIT_NAME=${SPLIT_REPO:-}
+    if [[ -z $SPLIT_NAME ]]; then
+      local r
+      while IFS= read -r r; do
+        r=${r//[[:space:]]/}
+        if [[ -n $r && ${r,,} != "${SMOKE_NAME,,}" ]]; then
+          SPLIT_NAME=$r
+          break
+        fi
+      done < <(tr ',' '\n' <<<"$repos")
+    fi
+    if [[ -z $SPLIT_NAME || ${SPLIT_NAME,,} == "${SMOKE_NAME,,}" ]]; then
+      fail 'split needs a second repository in RUNNER_REPOS (SPLIT_REPO names it)'
+      return 1
+    fi
+    SPLIT="$OWNER/$SPLIT_NAME"
+    if ! grep -qiE "(^|,)[[:space:]]*${SPLIT_NAME}[[:space:]]*(,|$)" <<<"$repos"; then
+      fail "the split repository ${SPLIT/$OWNER\//<owner>/} is not in RUNNER_REPOS"
+      ok=0
+    fi
+    if gh_user workflow view "$SMOKE_WORKFLOW" --repo "$SPLIT" >/dev/null 2>&1; then
+      pass "the split repository ${SPLIT/$OWNER\//<owner>/} has the workflow $SMOKE_WORKFLOW"
+    else
+      fail "the split repository ${SPLIT/$OWNER\//<owner>/} has no workflow $SMOKE_WORKFLOW that gh can see (copy the template from examples/runner-smoke there, on its default branch)"
+      ok=0
+    fi
+  fi
   local count
   count=$(setting 1 SLOT_COUNT)
   count=${count:-3}
   for ((n = 1; n <= count; n++)); do
     if [[ $(setting "$n" ASSIGNMENT) == dynamic ]]; then
       DYNAMIC+=("$n")
-    elif [[ $(setting "$n" GITHUB_REPO | tr '[:upper:]' '[:lower:]') == "${SMOKE_NAME,,}" ]]; then
-      fail "slot $n is static on ${SMOKE/$OWNER\//<owner>/}: it would take the jobs before a dynamic slot (make it dynamic, or point it elsewhere, for this acceptance)"
-      ok=0
+    else
+      local static_repo
+      static_repo=$(setting "$n" GITHUB_REPO | tr '[:upper:]' '[:lower:]')
+      if [[ $static_repo == "${SMOKE_NAME,,}" ]]; then
+        fail "slot $n is static on ${SMOKE/$OWNER\//<owner>/}: it would take the jobs before a dynamic slot (make it dynamic, or point it elsewhere, for this acceptance)"
+        ok=0
+      elif ((WANT_SPLIT)) && [[ $static_repo == "${SPLIT_NAME,,}" ]]; then
+        fail "slot $n is static on ${SPLIT/$OWNER\//<owner>/}: it would take the jobs before a dynamic slot (make it dynamic, or point it elsewhere, for this acceptance)"
+        ok=0
+      fi
     fi
   done
   if ((${#DYNAMIC[@]} > 0)); then
@@ -472,11 +535,139 @@ scenario_stale() {
   fi
 }
 
+# claimed_repos: the repository named in each existing claim of a dynamic slot, one per line.
+claimed_repos() {
+  local n f r
+  for n in "${DYNAMIC[@]}"; do
+    f=$RUN_DIR/claims/slot-$n
+    if [[ -r $f ]]; then
+      read -r r _ <"$f" || true
+      [[ -z $r ]] || printf '%s\n' "${r##*/}"
+    fi
+  done
+}
+have_claim() { [[ -n $(claimed_repos) ]]; }
+
+# split_done SMOKE_RUN_ID OTHER_RUN_ID: both runs completed.
+split_done() { run_completed "$1" "$SMOKE" && run_completed "$2" "$SPLIT"; }
+
+# JQ_SPLIT_ORDER: input = {older: [jobs], newer: [jobs]}. Prints "first_older first_newer late" =
+# which run's job started first ("older"/"newer") and how many jobs of the older run started after
+# the first job of the newer run.
+# shellcheck disable=SC2016  # $first is a jq variable
+JQ_SPLIT_ORDER='([.older[].started_at] | min) as $o
+  | ([.newer[].started_at] | min) as $n
+  | (if $o <= $n then "older" else "newer" end) as $first
+  | [$first, ([.older[] | select(.started_at > $n)] | length)] | "\(.[0]) \(.[1])"'
+
+scenario_split() {
+  section 'split. Demand in two repositories: the older demand is served first, every job runs'
+  repo_idle "$SMOKE" smoke || return 0
+  repo_idle "$SPLIT" split || return 0
+  all_idle || {
+    fail 'the dynamic slots are not idle at the start (run the idle scenario first)'
+    return 0
+  }
+  local since ida idb start=$SECONDS
+  since=$(date '+%Y-%m-%d %H:%M:%S')
+  # Stop the dispatcher so that both queues exist before the first snapshot: otherwise the slots
+  # would start serving the first run before the second one is queued.
+  systemctl stop "$DISPATCHER"
+  STOPPED_DISPATCHER=1
+  note "stopped $DISPATCHER"
+  dispatch "$SPLIT" || return 0
+  idb=$RUN_ID
+  note "waiting ${SPLIT_GAP}s so that the second repository's demand is clearly older"
+  sleep "$SPLIT_GAP"
+  dispatch "$SMOKE" || return 0
+  ida=$RUN_ID
+  systemctl start "$DISPATCHER"
+  STOPPED_DISPATCHER=0
+  note "started $DISPATCHER"
+  if wait_until "$CLAIM_TIMEOUT" 1 have_claim; then
+    local first
+    first=$(claimed_repos | sort -u | tr '\n' ' ')
+    first=${first% }
+    if [[ ${first,,} == "${SPLIT_NAME,,}" ]]; then
+      pass "the first claims went to the older demand (the second repository), $((SECONDS - start))s after the first dispatch"
+    else
+      fail "the first claims went to '${first//$OWNER\//}' ; the older demand was in ${SPLIT_NAME}"
+    fi
+  else
+    fail "no dynamic slot claimed anything within ${CLAIM_TIMEOUT}s of the dispatcher starting (journal of the dispatcher below)"
+    journal_since "$DISPATCHER" "$since"
+    cancel_run "$ida" "$SMOKE"
+    cancel_run "$idb" "$SPLIT"
+    return 0
+  fi
+  if ! wait_until "$RUN_TIMEOUT" 5 split_done "$ida" "$idb"; then
+    fail "the two runs did not both complete within ${RUN_TIMEOUT}s"
+    return 0
+  fi
+  note "both runs completed after $((SECONDS - start))s"
+
+  local conclusion label repo id
+  for label in "smoke $SMOKE $ida" "second $SPLIT $idb"; do
+    read -r label repo id <<<"$label"
+    conclusion=$(gh_user run view "$id" --repo "$repo" --json conclusion --jq .conclusion 2>/dev/null) || conclusion='?'
+    if [[ $conclusion == success ]]; then pass "the $label repository's run concluded: success"; else fail "the $label repository's run concluded: $conclusion"; fi
+  done
+  if ! gh_user api "repos/$SMOKE/actions/runs/$ida/jobs?per_page=100" >"$OUT_DIR/jobs-split-smoke.json" 2>/dev/null ||
+    ! gh_user api "repos/$SPLIT/actions/runs/$idb/jobs?per_page=100" >"$OUT_DIR/jobs-split-other.json" 2>/dev/null; then
+    fail 'could not read the job lists of the two runs'
+    return 0
+  fi
+  local ok_a ok_b
+  ok_a=$(jq '[.jobs[] | select(.conclusion == "success")] | length' "$OUT_DIR/jobs-split-smoke.json")
+  ok_b=$(jq '[.jobs[] | select(.conclusion == "success")] | length' "$OUT_DIR/jobs-split-other.json")
+  if [[ $ok_a == "$EXPECTED_JOBS" && $ok_b == "$EXPECTED_JOBS" ]]; then
+    pass "$ok_a of $EXPECTED_JOBS jobs succeeded in each repository"
+  else
+    fail "jobs that succeeded: $ok_a of $EXPECTED_JOBS in the smoke repository, $ok_b of $EXPECTED_JOBS in the second"
+  fi
+
+  local names distinct total name bad=0
+  names=$(jq -rs '[.[].jobs[].runner_name] | .[]' "$OUT_DIR/jobs-split-smoke.json" "$OUT_DIR/jobs-split-other.json" | sort)
+  total=$(wc -l <<<"$names")
+  distinct=$(sort -u <<<"$names" | wc -l)
+  while IFS= read -r name; do
+    [[ $name =~ $(dyn_regex) ]] || {
+      bad=1
+      note "job ran on $name, which is not a dynamic slot's runner"
+    }
+  done < <(sort -u <<<"$names")
+  if ((bad == 0)); then pass "every job ran on a dynamic slot's runner"; else fail 'a job ran on a runner that is not a dynamic slot'; fi
+  if ((distinct == total)); then pass "$total jobs ran on $distinct distinct runners (one fresh runner per job)"; else fail "$total jobs ran on only $distinct distinct runners"; fi
+
+  local max
+  max=$(jq -s "{jobs: (.[0].jobs + .[1].jobs)} | $JQ_MAX_CONCURRENT" "$OUT_DIR/jobs-split-smoke.json" "$OUT_DIR/jobs-split-other.json")
+  if ((max >= 1 && max <= ${#DYNAMIC[@]})); then
+    pass "at most $max jobs at the same time over both repositories, with ${#DYNAMIC[@]} dynamic slot(s)"
+  else
+    fail "$max jobs at the same time with ${#DYNAMIC[@]} dynamic slot(s)"
+  fi
+
+  local order first_run late allowed=$((${#DYNAMIC[@]} - 1))
+  order=$(jq -s "{older: .[1].jobs, newer: .[0].jobs} | $JQ_SPLIT_ORDER" -r "$OUT_DIR/jobs-split-smoke.json" "$OUT_DIR/jobs-split-other.json")
+  read -r first_run late <<<"$order"
+  if [[ $first_run == older ]]; then pass 'the first job to start belonged to the older demand'; else fail 'the first job to start belonged to the newer demand'; fi
+  if ((late <= allowed)); then
+    pass "$late job(s) of the older run started after the first job of the newer run (at most $allowed with ${#DYNAMIC[@]} slot(s): the last jobs of the older run are already covered by claims)"
+  else
+    fail "$late jobs of the older run started after the first job of the newer run (at most $allowed expected): the newer demand was served too early"
+  fi
+  if wait_until 150 3 all_idle; then
+    pass 'the dynamic slots went back to idle: no container, no registration, no claim'
+  else
+    fail 'a dynamic slot did not return to idle within 150s of the runs completing'
+  fi
+}
+
 summary() {
   section 'Summary'
   printf '%d passed, %d failed\n' "$PASS" "$FAIL"
   printf 'report: %s\n' "$REPORT"
-  printf 'other files in %s: jobs.json (if claim ran; keep it local)\n' "$OUT_DIR"
+  printf 'other files in %s: jobs.json (if claim ran), jobs-split-*.json (if split ran); keep them local\n' "$OUT_DIR"
 }
 
 main() {
@@ -495,6 +686,7 @@ main() {
       claim) scenario_claim ;;
       timeout) scenario_timeout ;;
       stale) scenario_stale ;;
+      split) scenario_split ;;
     esac
   done
   summary
@@ -510,8 +702,9 @@ SCENARIOS=("$@")
 for s in "${SCENARIOS[@]}"; do
   case $s in
     idle | claim | timeout | stale) ;;
+    split) WANT_SPLIT=1 ;;
     *)
-      echo "error: unknown scenario '$s' (idle, claim, timeout or stale)" >&2
+      echo "error: unknown scenario '$s' (idle, claim, timeout, stale or split)" >&2
       exit 2
       ;;
   esac

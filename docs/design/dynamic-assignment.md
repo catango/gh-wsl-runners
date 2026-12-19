@@ -347,8 +347,9 @@ host, a check or acceptance script.
 
 ### Results on the host (2026-12-19)
 
-The implemented scenarios are `idle`, `claim`, `timeout` and `stale` (the list above was the plan;
-`claim` covers `skew`). Setup: two dynamic slots and one static slot on another repository, three
+The scenarios run on the host were `idle`, `claim`, `timeout` and `stale` (the list above was the plan;
+`claim` covers `skew`). `split` is written since (`SPLIT_REPO`, `SPLIT_GAP`; the dispatcher is stopped while both runs are queued, so the
+two queues exist before the first snapshot) and has not run on the host yet. Setup: two dynamic slots and one static slot on another repository, three
 repositories in `RUNNER_REPOS`, the smoke workflow with six matrix jobs.
 
 - `check-phase6.sh` passed 35 of 35 (after a first run that failed 20 of 27 only because the slots
@@ -367,8 +368,8 @@ repositories in `RUNNER_REPOS`, the smoke workflow with six matrix jobs.
     runners (`took no job`), the registrations were gone and the slots were idle again within the limit.
   - `stale`: with the dispatcher stopped the snapshot is removed, nothing was claimed in 80 s and the
     slots warned; claims resumed 8 s after the dispatcher started.
-- Not yet measured on the host: `split` (jobs queued in two repositories, oldest first; covered by
-  `scripts/test-slots.sh`), `guard` (a listed repository turned public; covered by tests and, for the
+- Not yet measured on the host: `split` (jobs queued in two repositories, oldest first; the scenario is written, the
+  choice itself is covered by `scripts/test-slots.sh`), `guard` (a listed repository turned public; covered by tests and, for the
   static path, by Phase 3) and the median queue-to-start comparison of the latency report (one
   sample above: 26 s to the claim, then the usual registration time).
 

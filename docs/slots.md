@@ -164,11 +164,21 @@ installed on them.
    is exercised, so a failure there is worth a look before the scenarios.
 
 **Acceptance:** `sudo scripts/accept-phase6.sh` runs `idle`, `claim`, `timeout` and `stale` in that
-order (name scenarios to run fewer). For the run, make every slot that could serve the smoke
+order (name scenarios to run fewer, or `split`, which is not in the default list). For the run, make every slot that could serve the smoke
 repository dynamic; a static slot on it would take the jobs first, and the script refuses to start
 then. It needs your own `gh` login, like `accept-phase3.sh`, starts and cancels smoke workflow runs
-and stops and starts the dispatcher during `stale` (restored also on Ctrl-C). It reports the offline
+and stops and starts the dispatcher during `stale` and `split` (restored also on Ctrl-C). It reports the offline
 window of a fresh runner as a note. Paste `report.txt`.
+
+`split` checks demand in two repositories at once (oldest first). It needs a second repository in
+`RUNNER_REPOS` (`SPLIT_REPO`, default: the first other entry) with no static slot on it and the smoke
+workflow copied there from `examples/runner-smoke/` (on its default branch). It stops the dispatcher,
+queues one smoke run in the second repository, waits `SPLIT_GAP` (30 s), queues one in the smoke
+repository, starts the dispatcher, and then checks that the first claims went to the older demand, that
+all jobs of both runs succeeded on distinct dynamic runners, that no more ran at once than there are
+dynamic slots, and that at most (dynamic slots - 1) jobs of the older run started after the first job
+of the newer one (the last jobs of the older run are already covered by claims). The dispatcher is
+restored also on Ctrl-C.
 
 **Operate:**
 
