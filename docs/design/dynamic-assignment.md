@@ -373,6 +373,15 @@ repositories in `RUNNER_REPOS`, the smoke workflow with six matrix jobs.
     runners (`took no job`), the registrations were gone and the slots were idle again within the limit.
   - `stale`: with the dispatcher stopped the snapshot is removed, nothing was claimed in 80 s and the
     slots warned; claims resumed 8 s after the dispatcher started.
+- Any-repository mode (`RUNNER_REPOS=*`, 2026-12-19), three dynamic slots and no static slot:
+  `check-phase6.sh` passed 34 of 34 right after `install.sh` restarted the dispatcher. The snapshot held four
+  private repositories, one of them never listed anywhere, and the dispatcher journal showed that
+  repository's queued jobs (4, then down to 0) being served by the dynamic slots before the check ran. The
+  watchdog's narrow token listed the runners of a repository taken from the snapshot. Two findings, both
+  fixed (PR 52): a first check straight after a restart failed 28 of 30 because the first cycle had not
+  written the snapshot yet (the check now waits up to 90 s), and the dispatcher's stop logged `Failed with
+  result 'exit-code'` because the unit did not list exit 143 as success (`SuccessExitStatus=143`; the next
+  stop logged `Deactivated successfully`).
 - Not yet measured on the host: `split` (jobs queued in two repositories, oldest first; the scenario is written, the
   choice itself is covered by `scripts/test-slots.sh`), `guard` (a listed repository turned public; covered by tests and, for the
   static path, by Phase 3) and the median queue-to-start comparison of the latency report (one
