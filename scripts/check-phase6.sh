@@ -189,6 +189,15 @@ check_snapshot() {
   section 'Demand snapshot'
   local snap=$RUN_DIR/demand.json now gen age max_age mode name
   max_age=$(number ASSIGN_MAX_AGE_SEC 60)
+  # A restart removes the snapshot and the first cycle takes a moment (it polls every repository):
+  # give a running dispatcher up to 90 s before calling it missing.
+  if [[ ! -f $snap ]] && [[ $(systemctl is-active "$DISPATCHER_UNIT" 2>/dev/null || true) == active ]]; then
+    show "waiting up to 90s for the first snapshot of the dispatcher"
+    for _ in $(seq 1 45); do
+      [[ -f $snap ]] && break
+      sleep 2
+    done
+  fi
   if [[ ! -f $snap ]]; then
     fail "$snap does not exist (the dispatcher is not running, or has not finished its first cycle)"
     return

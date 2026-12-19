@@ -17,6 +17,8 @@ Restart=always
 # 78 (EX_CONFIG): bad settings or credentials, or the installation cannot be read. Restarting
 # cannot fix that: fix the cause, then `systemctl reset-failed runners-dispatcher; systemctl start runners-dispatcher`.
 RestartPreventExitStatus=78
+# A stop or restart ends it with 143 (the TERM trap): a normal stop, not a failure.
+SuccessExitStatus=143
 RestartSec=10
 TimeoutStopSec=30
 # It holds a GitHub App token in memory and talks to the network only: keep it small.
