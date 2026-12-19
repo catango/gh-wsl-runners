@@ -184,7 +184,7 @@ window of a fresh runner as a note. Paste `report.txt`.
 
 `split` checks demand in two repositories at once (oldest first). It needs a second repository in
 `RUNNER_REPOS` (`SPLIT_REPO`, default: the first other entry) with no static slot on it and the smoke
-workflow copied there from `examples/runner-smoke/` (on its default branch). It stops the dispatcher,
+workflow copied there from `examples/runner-smoke/` (on its default branch). The App must be installed on it and it must be private: the scenario first checks that the demand snapshot lists it, and stops there if not (a repository the App cannot see never gets a runner). It stops the dispatcher,
 queues one smoke run in the second repository, waits `SPLIT_GAP` (30 s), queues one in the smoke
 repository, starts the dispatcher, and then checks that the first claims went to the older demand, that
 all jobs of both runs succeeded on distinct dynamic runners, that no more ran at once than there are
