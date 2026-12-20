@@ -304,9 +304,11 @@ Design notes (Phase 4):
 - The prune script removes images one by one with `docker image rm` and never forces: `docker image prune
   -a` would remove the runner image in the ten seconds between two jobs of a slot. Volumes: only
   `docker volume prune` without `--all`, so the mirror's named volume is never touched.
-- Suspected, not measured: `slot-cleanup.sh` runs `docker rm -f` without `-v`, so a slot killed on timeout
-  may leave its anonymous volume behind. The prune timer collects such volumes; measure on the host
-  (`docker system df`, `docker volume ls`) before changing the script.
+- Measured on the host (2026-12-20): no volume leak. After `accept-phase6.sh timeout` (the idle watchdog stopped
+  three containers) `docker volume ls -f dangling=true` listed nothing, and `docker system df` showed only the
+  two named volumes (mirror and proxy cache), both active: `docker run --rm` removes the anonymous
+  `/var/lib/docker` volume with the container. `slot-cleanup.sh` keeps `docker rm -f` without `-v`; the prune
+  timer would collect a volume left by a daemon crash.
 
 **Phase 5 – Smoke test.** The human creates a **private** repo from `examples/runner-smoke/`,
 installs the App on it, and assigns all slots to it.
