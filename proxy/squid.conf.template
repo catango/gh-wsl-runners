@@ -46,6 +46,17 @@ acl cache_hosts dstdomain "/etc/squid/allowlist/hosts.txt"
 # credentials is neither answered from the cache nor stored, whatever the upstream cache headers say.
 acl has_auth req_header Authorization .
 cache deny has_auth
+# storage.googleapis.com serves every Cloud Storage bucket, public and private, so it is decrypted but only
+# one shape of URL is ever stored: the versioned Chrome for Testing archives (Selenium Manager, Puppeteer,
+# ...), e.g. /chrome-for-testing-public/<a.b.c.d>/linux64/chromedriver-linux64.zip. The pattern has no dot
+# except in the version and the extension and no percent sign. Squid unescapes the path once before it
+# matches, as Cloud Storage does: an encoded name that resolves to an archive is the same object and may be
+# stored, dot segments (even as %2e%2e) and a double-encoded path (it keeps a percent sign) are not, so a
+# request cannot be steered at another bucket or object. A signed URL of a private object never matches
+# either.
+acl gcs_host dstdomain storage.googleapis.com
+acl gcs_cft_archive urlpath_regex ^/chrome-for-testing-public/[0-9]+(\.[0-9]+){3}/[a-z0-9-]+/[a-z0-9-]+\.zip$
+cache deny gcs_host !gcs_cft_archive
 cache allow cache_hosts
 # Package mirrors over plain HTTP (apt). The list is baked into the image: no TLS is involved, so no CA
 # constraint limits it, and a change must go through review and a new image.
@@ -81,6 +92,8 @@ refresh_pattern . 0 20% 4320
 
 # --- Hygiene -------------------------------------------------------------------------------------
 via off
+# Signed URLs (Cloud Storage, release assets) carry their credentials in the query string: never log it.
+strip_query_terms on
 forwarded_for delete
 # The ICMP pinger needs raw sockets, which the container does not have (and Squid does not need).
 pinger_enable off

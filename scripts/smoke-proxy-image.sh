@@ -12,7 +12,9 @@
 #     that verifies against the name-constrained CA (Squid must name only the requested host in the
 #     leaf: copying the origin's alternative names breaks the constraints), another host tunnelled
 #     with its real certificate, cache hits for a package tarball, no caching of a request that
-#     carries an Authorization header, refusal of other ports
+#     carries an Authorization header, refusal of other ports, and on storage.googleapis.com (a host
+#     that serves every Cloud Storage bucket) a stored Chrome for Testing archive but no stored object of
+#     another bucket
 set -euo pipefail
 
 image=${1:?usage: smoke-proxy-image.sh IMAGE}
@@ -145,6 +147,24 @@ get -H 'Authorization: Bearer smoke-test-not-a-token' "$tgz"
 get -H 'Authorization: Bearer smoke-test-not-a-token' "$tgz"
 ok 'four tarball requests sent (two plain, two with an Authorization header)'
 
+# storage.googleapis.com: decrypted, but only the versioned Chrome for Testing archives are stored.
+# The driver archive of an old release is 8 MB and immutable. The same host also serves other public
+# buckets and (not tested here) private ones: those must be answered but never stored.
+# Squid unescapes the path before matching (seen here: an archive requested with %2f for a slash was a cache
+# hit, and Cloud Storage serves the same object for it), so encoded forms need no live control; the pattern
+# itself is tested in scripts/test-proxy.sh.
+GCS=https://storage.googleapis.com
+CFT=$GCS/chrome-for-testing-public/121.0.6167.85/linux64/chromedriver-linux64.zip
+get "$CFT"
+get "$CFT"
+get -H 'Authorization: Bearer smoke-test-not-a-token' "$CFT"
+get -H 'Authorization: Bearer smoke-test-not-a-token' "$CFT"
+# another public bucket on the same host
+OTHER=$GCS/chromium-browser-snapshots/Linux_x64/LAST_CHANGE
+get "$OTHER"
+get "$OTHER"
+ok 'Cloud Storage requests sent (the archive twice plus twice with Authorization, another bucket twice)'
+
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --proxy "$P" http://example.com:8080/ || true)
 [[ $code == 403 ]] || bad "port 8080 through the proxy: HTTP $code, expected 403"
 ok 'a port other than 80/443 is refused (403)'
@@ -216,6 +236,22 @@ printf '  verdicts for plain http://example.com/ (not a mirror): %s\n' "${verdic
 ((${#verdicts[@]} >= 2)) || fail 'expected the example.com requests in the access log'
 for v in "${verdicts[@]}"; do
   [[ $v != *HIT* ]] || fail "a plain HTTP request to a host outside the mirror list was a $v"
+done
+
+step 'access log, Cloud Storage: only the Chrome for Testing archive is stored'
+mapfile -t verdicts < <(verdicts_for 'linux64/chromedriver-linux64\\.zip$')
+printf '  archive verdicts (two plain, two with Authorization): %s\n' "${verdicts[*]:-none}"
+((${#verdicts[@]} == 4)) || fail "expected 4 archive lines in the access log, found ${#verdicts[@]}"
+[[ ${verdicts[0]} == TCP_MISS ]] || fail "first archive request: ${verdicts[0]}, expected TCP_MISS"
+[[ ${verdicts[1]} == TCP_HIT || ${verdicts[1]} == TCP_MEM_HIT ]] || fail "second archive request: ${verdicts[1]}, expected a cache hit"
+for i in 2 3; do
+  [[ ${verdicts[i]} != *HIT* ]] || fail "archive request $((i + 1)) carried an Authorization header and was a ${verdicts[i]}"
+done
+mapfile -t verdicts < <(verdicts_for '/chromium-browser-snapshots/Linux_x64/LAST_CHANGE$')
+printf '  verdicts for another bucket on the same host: %s\n' "${verdicts[*]:-none}"
+((${#verdicts[@]} == 2)) || fail "expected 2 lines for the other bucket in the access log, found ${#verdicts[@]}"
+for v in "${verdicts[@]}"; do
+  [[ $v != *HIT* ]] || fail "another bucket on storage.googleapis.com was a $v"
 done
 
 step 'the process still runs as UID 13 and the container is still up'

@@ -14,6 +14,7 @@ language runtimes, package tarballs) are downloaded once instead of once per job
 | Traffic | What the proxy does |
 |---|---|
 | Hosts in the allowlist (`/etc/gh-runners/proxy/hosts.txt`, source: `proxy/allowlist/hosts.txt`) | Decrypts HTTPS with the local CA and caches `GET` and `HEAD`. |
+| `storage.googleapis.com` (in the allowlist, but special) | Decrypted like the others, because it serves every Cloud Storage bucket; **only** the versioned Chrome for Testing archives (`/chrome-for-testing-public/<version>/<platform>/<name>.zip`, used by Selenium Manager, Puppeteer and others) are stored. Every other object on that host is answered and never cached. |
 | apt mirrors on port 80 (`proxy/allowlist/http-hosts.txt`, baked into the proxy image) | Caches `GET` and `HEAD` of plain HTTP. No TLS is involved, so no CA constraint applies. Packages and `by-hash` files are kept for a long time; `InRelease`, `Packages` and other `dists/` metadata follow the mirror's own freshness and are revalidated when `apt` asks. |
 | Every other host (`CONNECT` to port 443) | Tunnels the connection untouched. Nothing is decrypted or cached. |
 | GitHub control plane, Actions storage, `ghcr.io` (`PROXY_NO_PROXY`) | Never reaches the proxy: the job connects directly. |
@@ -23,6 +24,10 @@ Rules that keep private content out of the cache:
 
 - Only the allowlisted public hosts are decrypted. A request that carries an `Authorization` header is
   **never** cached, whatever the server says (`registry.npmjs.org` also serves private packages).
+- `storage.googleapis.com` is the one allowlisted host that also serves private content (private buckets,
+  signed URLs). Squid stores a response from it only when the URL path has the shape of a Chrome for Testing
+  archive (`proxy/squid.conf.template`, `gcs_cft_archive`); the rest is passed through. Query strings are
+  never logged (`strip_query_terms on`), so a signed URL does not reach the journal.
 - Jobs cannot write to the cache. Only upstream responses to allowlisted GETs are stored, keyed by URL.
 - The local CA is name-constrained to exactly the allowlist (RSA 3072, 90 days). A stolen CA key can only
   impersonate those public hosts. The key never leaves the host and is never in an image or in git.
@@ -121,6 +126,12 @@ wildcards; `install.sh` copies the repository's list only once and tells you whe
 timer run notices the change and starts a rotation: the proxy only intercepts the hosts its CA permits, so
 a new host takes effect after the activation. Check the new host with `check-phase7.sh service` afterwards.
 
+**`storage.googleapis.com` needs the right order.** The path rule that limits what is stored from it is part
+of the proxy image. Pin a `PROXY_IMAGE` that has it (the image built after design amendment 17) and run
+`sudo ./install.sh` **before** the host goes into `/etc/gh-runners/proxy/hosts.txt`: an older image with that
+host on its allowlist would store every public object of every bucket. `install.sh` does not overwrite the
+host's `hosts.txt`, so add the line by hand.
+
 **Cache.** The cache is disposable. To empty it:
 
 ```bash
@@ -141,6 +152,15 @@ Watch the Squid security advisories: a fixed Squid release means a rebuild and a
   asset path without the signature, which contains an unguessable UUID. Another repository's job that
   already knows the UUID could get the cached bytes. Accepted; keep private release assets out of
   workflows that run untrusted code.
+- **`storage.googleapis.com` is decrypted as a whole.** The path rule limits what is *stored*, not what is
+  *decrypted*: a job's own downloads from a private bucket, on that host, pass through the proxy in clear
+  (never stored, and the log has no query string), and the name constraints of the CA now permit that host,
+  so a stolen CA key could impersonate any Cloud Storage bucket to a runner. Accepted for the gain (the
+  Chrome for Testing archives are a large download that every Selenium or Puppeteer job repeats); take the
+  host out of `hosts.txt` to undo it. Buckets addressed as `<bucket>.storage.googleapis.com` are other host
+  names and stay tunnelled. Whether Selenium Manager trusts the local CA through `SSL_CERT_FILE` or the system
+  store was not verified on a host: check the first Selenium job with `proxy-stats.sh` (hits for
+  `storage.googleapis.com`).
 - **A poisoned cache entry.** The proxy verifies upstream certificates, but a compromised upstream or a bug
   could still put bad bytes in the cache. Lockfiles with hashes make that fail verification instead of
   running (section 6).
