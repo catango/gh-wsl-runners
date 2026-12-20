@@ -578,6 +578,17 @@ scenario_split() {
     fail 'the dynamic slots are not idle at the start (run the idle scenario first)'
     return 0
   }
+  # A repository the dispatcher does not serve (App not installed, not private, or not seen yet: the
+  # eligibility is refreshed hourly) would never get a runner: say so before queueing anything.
+  local sq
+  sq=$(jq -r --arg r "${SPLIT_NAME,,}" '[.repos | to_entries[] | select(.key | ascii_downcase == $r) | .value.queued][0] // "missing"' "$RUN_DIR/demand.json" 2>/dev/null) || sq=unreadable
+  if [[ $sq == 0 ]]; then
+    pass 'the demand snapshot lists the split repository with queued=0 (the dispatcher serves it)'
+  else
+    fail "the demand snapshot does not list the split repository as served ($sq): the App is not installed on it, it is not private, or the dispatcher has not seen it yet (restart $DISPATCHER to refresh the eligibility; journal below)"
+    journal_since "$DISPATCHER" "$(date -d '-10 minutes' '+%Y-%m-%d %H:%M:%S')"
+    return 0
+  fi
   local since ida idb start=$SECONDS
   since=$(date '+%Y-%m-%d %H:%M:%S')
   # Stop the dispatcher so that both queues exist before the first snapshot: otherwise the slots
@@ -612,6 +623,8 @@ scenario_split() {
   fi
   if ! wait_until "$RUN_TIMEOUT" 5 split_done "$ida" "$idb"; then
     fail "the two runs did not both complete within ${RUN_TIMEOUT}s"
+    cancel_run "$ida" "$SMOKE"
+    cancel_run "$idb" "$SPLIT"
     return 0
   fi
   note "both runs completed after $((SECONDS - start))s"
