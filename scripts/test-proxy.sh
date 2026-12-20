@@ -168,10 +168,44 @@ TPL=$ROOT/proxy/squid.conf.template
 line_of() { grep -n -m1 -- "$1" "$TPL" | cut -d: -f1; }
 check 'plain-HTTP caching is limited to the mirror list and to port 80 traffic (proto HTTP)' bash -c "grep -qx 'cache allow plain_http http_cache_hosts' '$TPL' && grep -qx 'acl plain_http proto HTTP' '$TPL' && grep -qx 'acl http_cache_hosts dstdomain \"/etc/squid/http-cache-hosts.txt\"' '$TPL'"
 check 'requests with Authorization are denied before any cache allow' bash -c "[[ \$(grep -n -m1 '^cache deny has_auth' '$TPL' | cut -d: -f1) -lt \$(grep -n -m1 '^cache allow' '$TPL' | cut -d: -f1) ]]"
-check 'everything else is still denied last' bash -c "[[ \$(grep -c '^cache ' '$TPL') == 4 && \$(grep '^cache ' '$TPL' | tail -n 1) == 'cache deny all' ]]"
+check 'everything else is still denied last' bash -c "[[ \$(grep -c '^cache ' '$TPL') == 5 && \$(grep '^cache ' '$TPL' | tail -n 1) == 'cache deny all' ]]"
+check 'storage.googleapis.com is stored only for the Chrome for Testing archive shape, decided before any cache allow' bash -c "grep -qx 'acl gcs_host dstdomain storage.googleapis.com' '$TPL' && grep -qxF 'cache deny gcs_host !gcs_cft_archive' '$TPL' && [[ \$(grep -n -m1 '^cache deny gcs_host' '$TPL' | cut -d: -f1) -lt \$(grep -n -m1 '^cache allow' '$TPL' | cut -d: -f1) ]]"
+# The path pattern itself (Squid uses POSIX extended regular expressions, like grep -E). Squid unescapes the path
+# once before matching, so the strings below are what the pattern sees: a percent sign left over is a double
+# encoding (%252e), and an encoded dot segment arrives as a literal one.
+GCS_RE=$(sed -n 's/^acl gcs_cft_archive urlpath_regex //p' "$TPL")
+check 'the Chrome for Testing pattern is defined once' bash -c "[[ -n '$GCS_RE' && \$(grep -c '^acl gcs_cft_archive ' '$TPL') == 1 ]]"
+for p in /chrome-for-testing-public/121.0.6167.85/linux64/chromedriver-linux64.zip \
+  /chrome-for-testing-public/121.0.6167.85/linux64/chrome-linux64.zip \
+  /chrome-for-testing-public/131.0.6778.204/mac-arm64/chrome-headless-shell-mac-arm64.zip \
+  /chrome-for-testing-public/9.0.1.2/win32/chromedriver-win32.zip; do
+  check "cached: $p" bash -c "grep -Eq '$GCS_RE' <<<'$p'"
+done
+for p in /chrome-for-testing-public/121.0.6167.85/linux64/chromedriver-linux64%2ezip \
+  /chrome-for-testing-public/121.0.6167.85/linux64/%2e%2e/a.zip \
+  /chrome-for-testing-public/121.0.6167.85/linux64/chromedriver-linux64%2fa.zip \
+  '/chrome-for-testing-public/../chromium-browser-snapshots/Linux_x64/chrome-linux.zip' \
+  /chrome-for-testing-public/121.0.6167.85/../../other-bucket/a.zip \
+  /chrome-for-testing-public/121.0.6167.85/linux64/../../../private/a.zip \
+  /chrome-for-testing-public/121.0.6167.85/linux64/a.zip/extra \
+  '/chrome-for-testing-public/121.0.6167.85/linux64/a.zip?x=1' \
+  /chrome-for-testing-public/latest/linux64/a.zip \
+  /chrome-for-testing-public/121.0.6167/linux64/a.zip \
+  /chrome-for-testing-public/121.0.6167.85/linux64/a.json \
+  /chrome-for-testing-public/121.0.6167.85/linux64/a.b.zip \
+  /chrome-for-testing-public/121.0.6167.85/a.zip \
+  /chrome-for-testing-public-other/121.0.6167.85/linux64/a.zip \
+  /other-bucket/121.0.6167.85/linux64/a.zip \
+  /other-bucket/chrome-for-testing-public/121.0.6167.85/linux64/a.zip \
+  /chromium-browser-snapshots/Linux_x64/LAST_CHANGE \
+  /CHROME-FOR-TESTING-PUBLIC/121.0.6167.85/linux64/a.zip \
+  / ''; do
+  check "not cached: ${p:-(empty)}" bash -c "! grep -Eq '$GCS_RE' <<<'$p'"
+done
 check 'hash-addressed files are matched before the always-revalidate rule for dists/' bash -c "[[ \$(grep -n -m1 '^refresh_pattern -i /by-hash/' '$TPL' | cut -d: -f1) -lt \$(grep -n -m1 '^refresh_pattern -i /dists/' '$TPL' | cut -d: -f1) ]]"
 check 'apt metadata (dists/): the mirror own freshness is honoured, without one it is revalidated every time (no override-expire, no ignore-reload)' grep -qx 'refresh_pattern -i /dists/ 0 0% 0' "$TPL"
 check 'package files (deb, udeb) are kept like the other immutable archives' grep -qE '^refresh_pattern -i .*\|deb\|udeb\)\$ 10080 100% 525600 override-expire ignore-reload$' "$TPL"
+check 'query strings (signed URLs) are never logged' grep -qx 'strip_query_terms on' "$TPL"
 check 'the generic rule still comes last' bash -c "[[ \$(grep '^refresh_pattern' '$TPL' | tail -n 1) == 'refresh_pattern . 0 20% 4320' ]]"
 
 ep_reset; printf 'nodejs.org' >"$T/allow/hosts.txt"

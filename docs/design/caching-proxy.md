@@ -144,6 +144,20 @@ public hosts are stored, keyed by URL.
   The id is scheme + host + path **without the query string**. Match only the exact release-asset
   path patterns on `release-assets.githubusercontent.com` and `objects.githubusercontent.com`;
   anything looser could let two different files share one cache key. Include unit tests.
+17. `storage.googleapis.com` is decrypted, with caching limited to the Chrome for Testing archives (decided
+    2026-12-20, after the tunnelled traffic showed it among the largest hosts and the human named Selenium
+    and Playwright as users of Chrome for Testing). It serves every Cloud Storage bucket, so the allowlist alone
+    would have cached any public object and decrypted private traffic for nothing. The Squid template adds
+    `cache deny` for that host unless the URL path matches
+    `^/chrome-for-testing-public/<a.b.c.d>/<platform>/<name>.zip$` (no dots but the version's and the
+    extension, no percent sign; Squid unescapes the path once before matching, as Cloud Storage does). Cost,
+    accepted: the CA's name constraints now cover the whole host, so a stolen CA key could impersonate any
+    Cloud Storage bucket to a runner, and a job's own private Cloud Storage downloads pass through the proxy
+    in clear (never stored; `strip_query_terms on` keeps signed URLs out of the log). Alternatives rejected:
+    allowlisting the host with the generic rules (stores private-adjacent content), baking Chrome into the
+    runner image (Google's apt repository offers only the current version, which conflicts with pinning).
+    Tested in `scripts/test-proxy.sh` (the pattern, mutation-checked) and `scripts/smoke-proxy-image.sh` (a
+    stored archive and an unstored object of another bucket, with a negative control).
 
 ### Allowlist
 
@@ -152,6 +166,8 @@ public hosts are stored, keyed by URL.
 - `install.sh` copies it to `/etc/gh-runners/proxy/hosts.txt` unless a local file already exists
   (local additions are allowed and stay out of git).
 - Any change requires reissuing the CA (staged rotation below).
+- `storage.googleapis.com` is the exception to "everything on the list is cached": Squid stores only the Chrome
+  for Testing archive shape from it (amendment 17).
 - Allowlisted hosts can also serve private content (private npm packages on `registry.npmjs.org`).
   Squid therefore has `cache deny` for requests with an `Authorization` header, independent of the
   upstream cache headers. Release assets of private repositories use signed URLs (no header) and are
