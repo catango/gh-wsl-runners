@@ -11,6 +11,7 @@ repo.maven.apache.org
 static.rust-lang.org
 proxy.golang.org
 cdn.playwright.dev
+playwright.download.prss.microsoft.com
 pkgs.tailscale.com
 # Decrypted, but proxy/squid.conf.template stores only the versioned Chrome for Testing archives from it
 # (/chrome-for-testing-public/<version>/<platform>/<name>.zip). The name constraints of the CA still cover the
