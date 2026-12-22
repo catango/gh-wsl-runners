@@ -199,6 +199,11 @@ restored also on Ctrl-C.
 - `cat /run/gh-runners/demand.json` (root): the snapshot, names and counts only. A dynamic slot
   distrusts it after `ASSIGN_MAX_AGE_SEC` and then waits with a warning: a stopped dispatcher stops
   dynamic slots from taking work, never running jobs or static slots.
+- Dynamic slots idle while a job is queued: look at the age of the snapshot (`now - generated_at`) and at
+  the dispatcher journal. `polling <repo> was refused (HTTP 4xx)` drops that repository until the next
+  eligibility check (hourly, or restart the dispatcher to check at once); `the polling token was refused
+  (HTTP 401): minting a new one` is the dispatcher recovering by itself. A repository the App was just
+  installed on is also only picked up at the next check.
 - A dynamic slot stopped with exit code 78 (the private guard refused the repository it claimed, a
   config error) needs a human exactly like a static one.
 - Going back to static: remove `ASSIGNMENT=dynamic` from the slot's file (and set `GITHUB_REPO` if

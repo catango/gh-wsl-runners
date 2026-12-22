@@ -200,6 +200,7 @@ extra permission does not widen what a stolen poll token can do.
 | Job cancelled after registration | Idle timeout stops the runner; the slot returns to the pool |
 | Repository turns public | Refused by `repo-guard.sh` (exit 78, slot stops as today); the dispatcher drops it at the next hourly eligibility refresh |
 | Rate limit | 304 responses are free; on a 403/429 the dispatcher backs off per `Retry-After` |
+| Polling token refused (HTTP 401) before `DISPATCHER_TOKEN_TTL_SEC` is up | The dispatcher mints a new polling token at once (once per cycle) and repeats the request. Observed on the host (2026-12-21): the first version treated a 401 like any other refusal and dropped the repositories until the next hourly eligibility check, which left them unserved for about 90 minutes. A likely cause is a clock that lagged behind after the host slept, so the token looked younger than it was. Any other 4xx still drops the repository until the next check |
 
 ## Verification before implementation (step 1)
 

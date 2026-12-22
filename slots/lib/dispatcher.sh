@@ -7,6 +7,8 @@
 # Eligible: listed in RUNNER_REPOS (or any, with RUNNER_REPOS=*), installed for the App, private.
 # Re-checked every hour, so a repository the App is newly installed on is picked up within the hour
 # in any-repository mode.
+# A polling token that GitHub refuses (HTTP 401) before its lifetime is up is replaced at once, once
+# per cycle; any other refusal drops the repository until the next eligibility check.
 # Each cycle (ASSIGN_POLL_SEC), per eligible repository, with conditional requests (a 304 is free):
 #   runs with status queued and in_progress -> their jobs -> queued jobs without a runner
 #   (runner_id null or 0) whose labels are a non-empty subset of RUNNER_LABELS; and the runners:
@@ -137,6 +139,20 @@ cached_get() {
     transient) return 1 ;;
     *) return 2 ;;
   esac
+}
+
+# mint_poll_token: a polling token (read access to the eligible repositories) in poll_token, its
+# birth in token_at. Returns app-token.sh's exit code; call it directly, not in a subshell.
+mint_poll_token() {
+  local rc=0
+  mint 'actions:read,administration:read,metadata:read' "$(IFS=,; printf '%s' "${eligible[*]}")" || rc=$?
+  if ((rc == 0)); then
+    poll_token=$MINT_TOKEN
+    MINT_TOKEN=''
+    token_at=$now
+    need_token=0
+  fi
+  return "$rc"
 }
 
 last_missing='' last_public=''
@@ -277,14 +293,9 @@ while :; do
 
   if ((!transient && ${#eligible[@]} > 0)) && ((need_token || now - token_at >= token_ttl)); then
     rc=0
-    mint 'actions:read,administration:read,metadata:read' "$(IFS=,; printf '%s' "${eligible[*]}")" || rc=$?
+    mint_poll_token || rc=$?
     case $rc in
-      0)
-        poll_token=$MINT_TOKEN
-        MINT_TOKEN=''
-        token_at=$now
-        need_token=0
-        ;;
+      0) ;;
       78) exit "$EX_CONFIG" ;;
       *)
         log 'could not get a polling token; will retry'
@@ -295,10 +306,35 @@ while :; do
 
   if ((!transient)); then
     API_AUTH=$poll_token
+    reminted=0
     for r in "${eligible[@]}"; do
       [[ -z ${dropped[$r]:-} ]] || continue
       rc=0
       poll_repo "$r" || rc=$?
+      if ((rc == 2)) && [[ $HTTP_STATUS == 401 ]] && ((!reminted)); then
+        # A 401 means the polling token is no longer valid although its lifetime has not run out
+        # (installation tokens last an hour; a clock that lagged behind, for example after the host
+        # slept, makes the dispatcher think it is younger). Mint a new one, once per cycle, and ask
+        # again: dropping the repository would leave it unserved until the next eligibility check.
+        reminted=1
+        need_token=1
+        log 'the polling token was refused (HTTP 401): minting a new one'
+        rc=0
+        mint_poll_token || rc=$?
+        case $rc in
+          0)
+            API_AUTH=$poll_token
+            rc=0
+            poll_repo "$r" || rc=$?
+            ;;
+          78) exit "$EX_CONFIG" ;;
+          *)
+            log 'could not get a polling token; will retry'
+            transient=1
+            break
+            ;;
+        esac
+      fi
       case $rc in
         0)
           last_json[$r]=$REPO_JSON

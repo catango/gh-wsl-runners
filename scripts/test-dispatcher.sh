@@ -255,6 +255,55 @@ run "$D"
 check 'a refused repository is dropped, the others are served' test "$(repos_of)" = "$(jq -S -c -n --argjson o "$OLDEST" '{r1: {queued: 3, oldest_queued_at: $o, idle_runners: 2}}')"
 check 'it is not polled again until the next eligibility check' test "$(count_keys '_repos_o_r2_actions_runs?status=queued')" = 1
 check 'and the journal says so' has "$T/err" 'polling r2 was refused (HTTP 404)'
+echo 'a polling token that GitHub refuses'
+Q1='/repos/o/r1/actions/runs?status=queued&per_page=100'
+Q2='/repos/o/r2/actions/runs?status=queued&per_page=100'
+setup
+resp_n POST /app/installations/42/access_tokens 3 201 '{"token":"ghs_poll3"}'
+resp_n GET "$Q1" 1 401 '{"message":"Bad credentials"}'
+run "$D"
+check 'a 401 inside the token lifetime does not fail the cycle' rc_is 0
+check 'the repository is served in the same cycle, not dropped until the next eligibility check' test "$(repos_of)" = "$EXPECTED"
+check 'a new polling token was minted (and no new eligibility token)' \
+  bash -c "[[ \$(grep -c '^POST' '$LOG/curl.keys') == 3 && \$(grep -c '^GET__installation' '$LOG/curl.keys') == 1 ]]"
+check 'the new token is narrowed like the first one' \
+  test "$(sed -n 3p "$LOG/curl.body" | jq -S -c .)" = '{"permissions":{"actions":"read","administration":"read","metadata":"read"},"repositories":["r1","r2"]}'
+paste -d' ' "$LOG/curl.keys" "$LOG/curl.stdin" >"$T/pairs"
+check 'the request is repeated with the new token' bash -c "grep -F 'GET__repos_o_r1_actions_runs?status=queued' '$T/pairs' | sed -n 2p | grep -q ghs_poll3"
+check 'and the other repository is polled with it too' bash -c "grep '_repos_o_r2_' '$T/pairs' | grep -q ghs_poll3 && ! grep '_repos_o_r2_' '$T/pairs' | grep -q ghs_poll2"
+check 'the journal says so' has "$T/err" 'the polling token was refused (HTTP 401): minting a new one'
+check 'no token reaches the journal' bash -c "! grep -q ghs_ '$T/err'"
+setup
+resp_n POST /app/installations/42/access_tokens 3 201 '{"token":"ghs_poll3"}'
+resp_n GET "$Q1" 1 401 '{"message":"Bad credentials"}'
+resp_n GET "$Q2" 1 401 '{"message":"Bad credentials"}'
+run "$D"
+check 'a second 401 in the same cycle does not mint again: that repository is dropped' \
+  bash -c "[[ $rc == 0 && \$(grep -c '^POST' '$LOG/curl.keys') == 3 ]]"
+check 'and the journal names it' has "$T/err" 'polling r2 was refused (HTTP 401)'
+check 'while the first repository is served' test "$(repos_of | jq -S -c 'keys')" = '["r1"]'
+setup
+export DISPATCHER_CYCLES=2
+resp_n POST /app/installations/42/access_tokens 3 500
+resp_n POST /app/installations/42/access_tokens 4 201 '{"token":"ghs_poll4"}'
+resp_n GET "$Q1" 1 401 '{"message":"Bad credentials"}'
+run "$D"
+check 'a transient failure of the new token ends no cycle in an error' rc_is 0
+check 'it is retried in the next cycle' bash -c "[[ \$(grep -c '^POST' '$LOG/curl.keys') == 4 ]]"
+check 'and the repository is served again' test "$(repos_of)" = "$EXPECTED"
+check 'the journal says that the token could not be minted' has "$T/err" 'could not get a polling token; will retry'
+setup
+resp_n POST /app/installations/42/access_tokens 3 401 '{"message":"Bad credentials"}'
+resp_n GET "$Q1" 1 401 '{"message":"Bad credentials"}'
+run "$D"
+check 'bad credentials when the new token is minted stop it with 78' rc_is 78
+setup
+resp_n POST /app/installations/42/access_tokens 3 201 '{"token":"ghs_poll3"}'
+resp GET "$Q1" 401 '{"message":"Bad credentials"}'
+run "$D"
+check 'a repository that keeps answering 401 with a new token is dropped, not retried for ever' \
+  bash -c "[[ $rc == 0 && \$(grep -c '^POST' '$LOG/curl.keys') == 3 && \$(grep -cF 'GET__repos_o_r1_actions_runs?status=queued' '$LOG/curl.keys') == 2 ]]"
+check 'and the others are still served' test "$(repos_of | jq -S -c 'keys')" = '["r2"]'
 setup
 echo old >"$SNAP"
 resp_n POST /app/installations/42/access_tokens 1 500
