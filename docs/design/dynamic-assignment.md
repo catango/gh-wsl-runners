@@ -77,7 +77,9 @@ Every poll cycle (`ASSIGN_POLL_SEC`, default 15), for each eligible repository:
 1. `GET /repos/{r}/actions/runs?status=queued` **and** `?status=in_progress`. The probe saw a run with
    one job in progress and others queued listed under `queued` (see "Results so far"), so the queued
    scan is the one that matters; the `in_progress` scan is kept as a cheap safeguard until a queued
-   job inside an `in_progress` run has been seen or ruled out.
+   job inside an `in_progress` run has been seen or ruled out. A third list, the 30 newest runs without a
+   status filter (the ones not completed count), covers a run that the filtered lists leave out (see "Failure
+   behaviour").
 2. For each run that changed, `GET /repos/{r}/actions/runs/{id}/jobs` and keep the jobs that are
    `status=queued`, have no runner assigned (`runner_id` null or 0), and whose `labels` are a non-empty subset of
    `RUNNER_LABELS` (GitHub compares labels case-insensitively). Jobs for GitHub-hosted labels,
@@ -200,6 +202,7 @@ extra permission does not widen what a stolen poll token can do.
 | Job cancelled after registration | Idle timeout stops the runner; the slot returns to the pool |
 | Repository turns public | Refused by `repo-guard.sh` (exit 78, slot stops as today); the dispatcher drops it at the next hourly eligibility refresh |
 | Rate limit | 304 responses are free; on a 403/429 the dispatcher backs off per `Retry-After` |
+| A queued run missing from the status-filtered lists | Observed on the host (2026-12-23): `GET /runs/{id}` and the unfiltered list showed a run as `queued` while `?status=queued` returned no run at all, so its four queued jobs were never counted and no runner started. The dispatcher also reads the 30 newest runs without a filter and looks at the ones not completed; the filtered lists stay for backlogs that reach further back. Still unseen: a queued run that is neither in the filtered lists nor among the 30 newest runs |
 | Polling token refused (HTTP 401) before `DISPATCHER_TOKEN_TTL_SEC` is up | The dispatcher mints a new polling token at once (once per cycle) and repeats the request. Observed on the host (2026-12-21): the first version treated a 401 like any other refusal and dropped the repositories until the next hourly eligibility check, which left them unserved for about 90 minutes. A likely cause is a clock that lagged behind after the host slept, so the token looked younger than it was. Any other 4xx still drops the repository until the next check |
 
 ## Verification before implementation (step 1)

@@ -10,7 +10,8 @@
 # A polling token that GitHub refuses (HTTP 401) before its lifetime is up is replaced at once, once
 # per cycle; any other refusal drops the repository until the next eligibility check.
 # Each cycle (ASSIGN_POLL_SEC), per eligible repository, with conditional requests (a 304 is free):
-#   runs with status queued and in_progress -> their jobs -> queued jobs without a runner
+#   runs with status queued and in_progress, plus the not completed ones among the 30 newest runs
+#   (the status-filtered list can miss a queued run) -> their jobs -> queued jobs without a runner
 #   (runner_id null or 0) whose labels are a non-empty subset of RUNNER_LABELS; and the runners:
 #   ours (<RUNNER_NAME_PREFIX>-<slot>-<epoch>), not busy, online or registered within
 #   RUNNER_IDLE_TIMEOUT_SEC + 60 s (a fresh JIT runner is offline until its container connects).
@@ -27,7 +28,7 @@
 #   RUNNER_LABELS RUNNER_NAME_PREFIX RUNNER_REPOS (comma separated names under GITHUB_OWNER, or * for
 #   every private repository the App is installed on)
 # Optional: ASSIGN_POLL_SEC (15) ASSIGN_MAX_AGE_SEC (60: how long a repository's last good result is
-#   reused when its poll fails) ASSIGN_MAX_RUNS (20: runs looked at per status and repository)
+#   reused when its poll fails) ASSIGN_MAX_RUNS (20: runs looked at per list and repository)
 #   RUNNER_IDLE_TIMEOUT_SEC (120) FAILURE_BACKOFF_SEC (30)
 # Tuning and testing: DISPATCHER_TOKEN_TTL_SEC (3000) DISPATCHER_ELIGIBILITY_SEC (3600)
 #   DISPATCHER_CYCLES (0 = run forever; N = stop after N cycles and keep the snapshot)
@@ -50,6 +51,7 @@ valid_name "$RUNNER_NAME_PREFIX" || die_config 'RUNNER_NAME_PREFIX has an invali
 poll=$(num ASSIGN_POLL_SEC 15 0)
 max_age=$(num ASSIGN_MAX_AGE_SEC 60 1)
 max_runs=$(num ASSIGN_MAX_RUNS 20 1)
+recent_runs=30   # newest runs read without a status filter (see poll_repo)
 idle_timeout=$(num RUNNER_IDLE_TIMEOUT_SEC 120 0)
 token_ttl=$(num DISPATCHER_TOKEN_TTL_SEC 3000 0)
 elig_every=$(num DISPATCHER_ELIGIBILITY_SEC 3600 0)
@@ -206,16 +208,26 @@ poll_repo() {
   local r=$1 st id p total jobs_all='[]' demand idle
   local -a ids=()
   local -A seen=()
-  for st in queued in_progress; do
-    p="/repos/$owner/$r/actions/runs?status=$st&per_page=100"
+  # Three lists, their run ids combined: the two status filters (they reach back past the newest
+  # runs) and the newest runs without a filter, of which the ones not completed count. GitHub's
+  # status-filtered list was seen to leave out a run that the run itself and the unfiltered list
+  # showed as queued (2026-12-23), so no job of that run was ever counted.
+  for st in queued in_progress recent; do
+    if [[ $st == recent ]]; then
+      p="/repos/$owner/$r/actions/runs?per_page=$recent_runs"
+    else
+      p="/repos/$owner/$r/actions/runs?status=$st&per_page=100"
+    fi
     cached_get "$p" || return $?
     total=$(jq -r '.total_count // 0' <<<"$CBODY")
+    [[ $st != recent ]] || total=0
     while IFS= read -r id; do
       [[ $id =~ ^[0-9]+$ ]] || continue
       [[ -z ${seen[$id]:-} ]] || continue
       seen[$id]=1
       ids+=("$id")
-    done < <(jq -r --argjson m "$max_runs" '[.workflow_runs[]?.id][:$m][]' <<<"$CBODY")
+    done < <(jq -r --argjson m "$max_runs" --arg st "$st" \
+      '[.workflow_runs[]? | select($st != "recent" or .status != "completed") | .id][:$m][]' <<<"$CBODY")
     if ((total > max_runs)) && [[ -z ${warned[$r/$st]:-} ]]; then
       warned[$r/$st]=1
       log "$r has $total runs with status $st; only the newest $max_runs are looked at (ASSIGN_MAX_RUNS)"
