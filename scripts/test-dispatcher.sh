@@ -159,6 +159,8 @@ fixture_repos() {
   local d=/repos/o/r1/actions
   getj "$d/runs?status=queued&per_page=100" '{"total_count":2,"workflow_runs":[{"id":101},{"id":103}]}'
   getj "$d/runs?status=in_progress&per_page=100" '{"total_count":2,"workflow_runs":[{"id":102},{"id":101}]}'
+  getj "$d/runs?per_page=30" '{"total_count":40,"workflow_runs":[{"id":104,"status":"completed"},{"id":103,"status":"queued"},{"id":102,"status":"in_progress"},{"id":101,"status":"queued"},{"id":100,"status":"queued"}]}'
+  getj "$d/runs/100/jobs?per_page=100" '{"jobs":[]}'
   getj "$d/runs/101/jobs?per_page=100" "{\"jobs\":[
     $(job queued null '["self-hosted","wsl-ubuntu-26.04"]' 2026-12-18T10:00:10Z),
     $(job queued 0 '["Self-Hosted","LINUX"]' 2026-12-18T10:00:05Z),
@@ -183,6 +185,7 @@ fixture_repos() {
   d=/repos/o/r2/actions
   getj "$d/runs?status=queued&per_page=100" '{"total_count":0,"workflow_runs":[]}'
   getj "$d/runs?status=in_progress&per_page=100" '{"total_count":0,"workflow_runs":[]}'
+  getj "$d/runs?per_page=30" '{"total_count":3,"workflow_runs":[{"id":201,"status":"completed"}]}'
   getj "$d/runners?per_page=100" '{"runners":[]}'
 }
 setup() { reset; set_env; tokens; fixture_installation; fixture_repos; }
@@ -201,6 +204,10 @@ check 'generated_at is the current time' test "$(jq -r '(.generated_at - '"$NOW"
 check 'the snapshot is mode 0600' test "$(stat -c %a "$SNAP")" = 600
 check 'no temp files are left in the run directory' test "$(find "$RUN" -mindepth 1 | wc -l)" = 1
 check 'a run listed as queued and in progress is looked at once' test "$(count_keys 'runs_101_jobs')" = 1
+check 'a run that is in the unfiltered list as well is still looked at once' test "$(count_keys 'runs_102_jobs')" = 1
+check 'a run older than the others is found in the unfiltered list too' test "$(count_keys 'runs_100_jobs')" = 1
+check 'a completed run of the unfiltered list is never looked at' test "$(count_keys 'runs_104_jobs')" = 0
+check 'the unfiltered list is asked for the newest 30 runs' has "$LOG/curl.keys" 'GET__repos_o_r1_actions_runs?per_page=30'
 check 'a repository that is public, foreign, not installed or not listed is never polled' \
   bash -c "! grep -E '_repos_o_(r3|r4|r5|r6)_' '$LOG/curl.keys'"
 check 'no job name reaches the snapshot or the journal' bash -c "! grep -q SECRETJOBNAME '$SNAP' && ! grep -q SECRETJOBNAME '$T/err'"
@@ -225,7 +232,7 @@ export DISPATCHER_CYCLES=2
 run "$D"
 check 'two cycles succeed' rc_is 0
 check 'the second cycle gives the same demand from 304 answers' test "$(repos_of)" = "$EXPECTED"
-check 'every repository request of the second cycle was conditional' test "$(grep -c . <(grep -v '^$' "$LOG/curl.inm"))" = 9
+check 'every repository request of the second cycle was conditional' test "$(grep -c . <(grep -v '^$' "$LOG/curl.inm"))" = 12
 check 'tokens and eligibility are not renewed inside their lifetime' \
   bash -c "[[ \$(grep -c '^POST' '$LOG/curl.keys') == 2 && \$(grep -c '^GET__installation' '$LOG/curl.keys') == 1 ]]"
 setup
@@ -255,6 +262,28 @@ run "$D"
 check 'a refused repository is dropped, the others are served' test "$(repos_of)" = "$(jq -S -c -n --argjson o "$OLDEST" '{r1: {queued: 3, oldest_queued_at: $o, idle_runners: 2}}')"
 check 'it is not polled again until the next eligibility check' test "$(count_keys '_repos_o_r2_actions_runs?status=queued')" = 1
 check 'and the journal says so' has "$T/err" 'polling r2 was refused (HTTP 404)'
+echo 'a run that the status-filtered lists leave out'
+# GitHub answered the run itself and the unfiltered list with status queued while the lists filtered by
+# status were empty (2026-12-23): its jobs were never counted.
+setup
+getj '/repos/o/r1/actions/runs?status=queued&per_page=100' '{"total_count":0,"workflow_runs":[]}'
+getj '/repos/o/r1/actions/runs?status=in_progress&per_page=100' '{"total_count":0,"workflow_runs":[]}'
+getj '/repos/o/r1/actions/runs?per_page=30' '{"total_count":1,"workflow_runs":[{"id":101,"status":"queued"}]}'
+run "$D"
+check 'a cycle succeeds' rc_is 0
+check 'its queued jobs are counted from the unfiltered list alone' \
+  test "$(repos_of | jq -S -c '.r1 | {queued, oldest_queued_at}')" = "$(jq -S -c -n --argjson o "$OLDEST" '{queued: 2, oldest_queued_at: $o}')"
+check 'and the other runs are not looked at' test "$(count_keys 'runs_102_jobs')$(count_keys 'runs_103_jobs')$(count_keys 'runs_100_jobs')" = 000
+setup
+export DISPATCHER_CYCLES=2
+resp_n GET '/repos/o/r1/actions/runs?per_page=30' 2 500
+run "$D"
+check 'a failed unfiltered list reuses the last good result like any failed poll' test "$(repos_of)" = "$EXPECTED"
+setup
+resp GET '/repos/o/r1/actions/runs?per_page=30' 404 '{"message":"Not Found"}'
+run "$D"
+check 'a refusal of the unfiltered list drops the repository like any refusal' test "$(repos_of | jq -S -c 'keys')" = '["r2"]'
+
 echo 'a polling token that GitHub refuses'
 Q1='/repos/o/r1/actions/runs?status=queued&per_page=100'
 Q2='/repos/o/r2/actions/runs?status=queued&per_page=100'
@@ -349,6 +378,7 @@ export RUNNER_REPOS=' * '
 d=/repos/o/r6/actions
 getj "$d/runs?status=queued&per_page=100" '{"total_count":0,"workflow_runs":[]}'
 getj "$d/runs?status=in_progress&per_page=100" '{"total_count":0,"workflow_runs":[]}'
+getj "$d/runs?per_page=30" '{"total_count":0,"workflow_runs":[]}'
 getj "$d/runners?per_page=100" '{"runners":[]}'
 run "$D"
 check 'a cycle succeeds' rc_is 0
@@ -387,7 +417,8 @@ setup
 export RUNNER_IDLE_TIMEOUT_SEC=0 ASSIGN_MAX_RUNS=1
 run "$D"
 check 'with no idle timeout an offline runner only counts for the 60 s of slack' test "$(jq -r '.repos.r1.idle_runners' "$SNAP")" = 2
-check 'only the newest runs are looked at (ASSIGN_MAX_RUNS)' test "$(count_keys 'runs_103_jobs')" = 0
+check 'only the newest runs of each list are looked at (ASSIGN_MAX_RUNS)' test "$(count_keys 'runs_100_jobs')" = 0
+check 'the newest active run of the unfiltered list still is' test "$(count_keys 'runs_103_jobs')" = 1
 check 'and the journal says so' has "$T/err" 'only the newest 1 are looked at'
 
 echo 'stopping'
